@@ -48,7 +48,7 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-use crate::common::{KafkaFixture, vector_binary_path};
+use crate::common::{CERTIFICATE_VERIFICATION_KEY, KafkaFixture, vector_binary_path};
 
 /// Generate a unique topic suffix per test run to avoid collisions.
 fn unique_suffix() -> String {
@@ -126,7 +126,10 @@ fn config_from_kafka_test_config(
 
     let tls = TlsConfig {
         enabled: tls_enabled,
-        skip_verify: kf.ssl_skip_verify,
+        skip_verify: kf
+            .librdkafka_overrides
+            .get(CERTIFICATE_VERIFICATION_KEY)
+            .is_some_and(|v| v == "false"),
         ..Default::default()
     };
 

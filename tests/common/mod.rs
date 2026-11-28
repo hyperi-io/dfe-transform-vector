@@ -24,6 +24,7 @@
 //! Credentials come from the project `.env` (never hard-coded), loaded from
 //! the repo root at the first call.
 
+use std::collections::HashMap;
 use std::env;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -162,6 +163,9 @@ pub fn load_dotenv() {
     let _ = dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env"));
 }
 
+/// librdkafka's broker certificate check, which a dev cluster turns off with `false`.
+pub const CERTIFICATE_VERIFICATION_KEY: &str = "enable.ssl.certificate.verification";
+
 /// Build a `KafkaConfig` from environment variables (live-cluster mode).
 ///
 /// Returns `None` if required broker list is not set.
@@ -170,6 +174,18 @@ fn live_config_from_env() -> Option<KafkaConfig> {
     if brokers_str.is_empty() {
         return None;
     }
+    let skip_verify = env::var("KAFKA_SSL_SKIP_VERIFY")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(true);
+    let librdkafka_overrides: HashMap<String, String> = skip_verify
+        .then(|| {
+            (
+                CERTIFICATE_VERIFICATION_KEY.to_string(),
+                "false".to_string(),
+            )
+        })
+        .into_iter()
+        .collect();
     Some(KafkaConfig {
         profile: KafkaProfile::DevTest,
         brokers: brokers_str.split(',').map(String::from).collect(),
@@ -181,9 +197,7 @@ fn live_config_from_env() -> Option<KafkaConfig> {
         sasl_password: env::var("KAFKA_SASL_PASSWORD")
             .ok()
             .map(SensitiveString::new),
-        ssl_skip_verify: env::var("KAFKA_SSL_SKIP_VERIFY")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(true),
+        librdkafka_overrides,
         ..Default::default()
     })
 }

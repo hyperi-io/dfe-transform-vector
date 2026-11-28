@@ -84,6 +84,9 @@ pub const KAFKA_COMPONENT_TYPE: &str = "kafka";
 /// librdkafka's broker hostname check, off when set to `none`.
 const HOSTNAME_VERIFICATION_KEY: &str = "ssl.endpoint.identification.algorithm";
 
+/// librdkafka's broker certificate check, off when set to `false`.
+const CERTIFICATE_VERIFICATION_KEY: &str = "enable.ssl.certificate.verification";
+
 /// librdkafka's producer key for the largest record it puts on the wire.
 const MESSAGE_MAX_BYTES_KEY: &str = "message.max.bytes";
 
@@ -845,7 +848,7 @@ fn insert_security_options(m: &mut Mapping, sasl: &SaslConfig, tls: &TlsConfig) 
         m.insert(key("sasl.mechanism"), val(&mechanism));
     }
     if verification_off(tls) {
-        m.insert(key("enable.ssl.certificate.verification"), val("false"));
+        m.insert(key(CERTIFICATE_VERIFICATION_KEY), val("false"));
     }
 }
 
@@ -855,7 +858,8 @@ fn insert_security_options(m: &mut Mapping, sasl: &SaslConfig, tls: &TlsConfig) 
 /// scalo never builds these clients and never applies its security floor to
 /// them. This is the config that floor judges instead. The side's raw
 /// `librdkafka_options` go into `librdkafka_overrides`, where every scalo
-/// release that judges raw maps finds them.
+/// release that judges raw maps finds them, as does the certificate check the
+/// generator turns off.
 #[must_use]
 pub fn kafka_client_config(
     brokers: &[String],
@@ -863,17 +867,23 @@ pub fn kafka_client_config(
     tls: &TlsConfig,
     librdkafka_options: &BTreeMap<String, String>,
 ) -> scalo::transport::KafkaConfig {
+    let mut librdkafka_overrides: HashMap<String, String> = librdkafka_options
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if verification_off(tls) {
+        librdkafka_overrides.insert(
+            CERTIFICATE_VERIFICATION_KEY.to_string(),
+            "false".to_string(),
+        );
+    }
     scalo::transport::KafkaConfig {
         brokers: brokers.to_vec(),
         security_protocol: security_protocol(sasl, tls)
             .unwrap_or("PLAINTEXT")
             .to_string(),
         sasl_mechanism: sasl_mechanism(sasl),
-        ssl_skip_verify: tls.skip_verify,
-        librdkafka_overrides: librdkafka_options
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        librdkafka_overrides,
         ..Default::default()
     }
 }
@@ -2133,7 +2143,6 @@ mod tests {
         let client = kafka_client_config(&brokers, &SaslConfig::default(), &tls, &options);
 
         assert_eq!(client.brokers, brokers);
-        assert!(client.ssl_skip_verify);
         assert_eq!(client.librdkafka_overrides.len(), options.len());
         for (key, value) in &options {
             assert_eq!(
@@ -2174,12 +2183,12 @@ librdkafka_options:
         assert_eq!(client.brokers, vec!["kafka-1:9093", "kafka-2:9093"]);
         assert_eq!(client.security_protocol, "SASL_SSL");
         assert_eq!(client.sasl_mechanism.as_deref(), Some("PLAIN"));
-        assert!(client.ssl_skip_verify);
         for (key, value) in [
             ("fetch.max.bytes", "52428800"),
             ("socket.keepalive.enable", "true"),
             ("queue.buffering.max.ms", "5"),
             (HOSTNAME_VERIFICATION_KEY, "none"),
+            (CERTIFICATE_VERIFICATION_KEY, "false"),
         ] {
             assert_eq!(
                 client.librdkafka_overrides.get(key).map(String::as_str),
@@ -2203,7 +2212,6 @@ librdkafka_options:
 
         assert_eq!(client.security_protocol, "PLAINTEXT");
         assert_eq!(client.sasl_mechanism, None);
-        assert!(!client.ssl_skip_verify);
         assert!(client.librdkafka_overrides.is_empty());
     }
 
@@ -2260,7 +2268,13 @@ librdkafka_options:
                 "{case}"
             );
             assert_eq!(read_back.sasl_mechanism, built.sasl_mechanism, "{case}");
-            assert_eq!(read_back.ssl_skip_verify, built.ssl_skip_verify, "{case}");
+            assert_eq!(
+                read_back
+                    .librdkafka_overrides
+                    .get(CERTIFICATE_VERIFICATION_KEY),
+                built.librdkafka_overrides.get(CERTIFICATE_VERIFICATION_KEY),
+                "{case}"
+            );
         }
     }
 }
