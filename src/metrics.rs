@@ -313,19 +313,20 @@ mod tests {
         // The manager the subcommand builds, minus the app-name namespace, so
         // the names read as the service emits them.
         let manager = MetricsManager::with_config(MetricsConfig::offline(""));
-        assert!(
-            manager.registry().manifest().metrics.is_empty(),
-            "a fresh manager starts with no catalogue"
-        );
+        // A fresh manager already lists the series scalo's own modules write.
+        let catalogue = |manager: &MetricsManager| -> Vec<String> {
+            manager
+                .registry()
+                .manifest()
+                .metrics
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        let before = catalogue(&manager);
 
         let _metrics = WrapperMetrics::register(&manager, "test-commit");
-        let names: Vec<String> = manager
-            .registry()
-            .manifest()
-            .metrics
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
+        let names = catalogue(&manager);
 
         for expected in [
             "crashes_total",
@@ -338,6 +339,10 @@ mod tests {
             "pipeline_ready",
             super::DEAD_LETTERS_DROPPED,
         ] {
+            assert!(
+                !before.iter().any(|n| n == expected),
+                "{expected} is catalogued before registration: {before:?}"
+            );
             assert!(
                 names.iter().any(|n| n == expected),
                 "{expected} is missing from the catalogue: {names:?}"

@@ -1707,7 +1707,7 @@ fn tls_skip_verify_is_refused_only_in_production() {
         assert_floor_refused(
             validate_with_app_env(&config, Some("production")),
             side,
-            "ssl_skip_verify",
+            "enable.ssl.certificate.verification",
         );
     }
 }
