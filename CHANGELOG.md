@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.69](https://github.com/hyperi-io/dfe-transform-vector/compare/v1.0.68...v1.0.69) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter and name caption elements by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/190
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/191
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/192
+
 ## [1.0.68](https://github.com/hyperi-io/dfe-transform-vector/compare/v1.0.67...v1.0.68) (2026-11-27)
 
 ### What's Changed
