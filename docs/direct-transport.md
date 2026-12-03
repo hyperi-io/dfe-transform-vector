@@ -6,7 +6,7 @@ The direct transport runs [dfe-transform-vector](architecture.md) with no broker
 |---|---|
 | Repo | [hyperi-io/dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), `src/bridge.rs` |
 | Image and chart | `ghcr.io/hyperi-io/dfe-transform-vector`. The chart opens the Push port when `config.source.transport` is `direct` or `grpc` |
-| Config reference | `source.transport`, `source.listen`, `sink.transport`, `sink.endpoint` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology |
+| Config reference | `source.transport`, `source.listen`, `source.listen_tls`, `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology |
 | Endpoints | Push listener on `source.listen` (`0.0.0.0:6000`). Loopback legs on `bridge.to_vector` (`127.0.0.1:6100`) and `bridge.from_vector` (`127.0.0.1:6101`) |
 | Metrics | `pipeline_dead_letters_dropped_total{reason}` on `:9090/metrics` |
 
@@ -124,6 +124,24 @@ flowchart TB
 ## Interfaces
 
 In a DFE deployment the supervisor generates the `sources:` and `sinks:` blocks, so a whole template mounted as a transform file is refused. `templates/bus.yaml` and `templates/direct.yaml` both pass `vector validate` as they stand. Copy a template's `transforms:` block, not the file.
+
+`source.listen_tls` serves the intake listener over TLS, and takes scalo's server `tls` section (`profile`, `cert_file`, `key_file`, `ca_files`, `client_auth`). `sink.endpoint_tls` is scalo's client `tls` section for an `https://` `sink.endpoint` (`profile`, `trust`, `ca_paths`, `server_name`). Both are in scalo-rs `docs/api/tls.md`. Unset, the intake serves plaintext, and a section beside an `http://` endpoint stops startup. The loopback legs stay plaintext inside the pod.
+
+```yaml
+source:
+  transport: direct
+  listen_tls:
+    profile: cnsa2
+    cert_file: /etc/tls/tls.crt
+    key_file: /etc/tls/tls.key
+sink:
+  transport: direct
+  endpoint: https://dfe-loader:6000
+  endpoint_tls:
+    profile: cnsa2
+    trust: bundle
+    ca_paths: /etc/tls/ca.crt
+```
 
 ## Scaling and failure
 

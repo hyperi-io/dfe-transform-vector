@@ -96,7 +96,7 @@ use scalo::worker::{AdaptiveWorkerPool, BatchEngine, EngineError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, SinkConfig, SourceConfig};
 use crate::metrics::count_dropped_dead_letters;
 use crate::{Error, Result};
 
@@ -204,7 +204,7 @@ impl Bridge {
 
         let inbound = if config.source.transport.is_direct() {
             let upstream = listener(
-                &GrpcConfig::server(&config.source.listen),
+                &upstream_config(&config.source),
                 acknowledgements,
                 Hold {
                     max: intake_hold(),
@@ -253,7 +253,7 @@ impl Bridge {
                 "bridge.from_vector listener",
             )
             .await?;
-            let downstream = GrpcTransport::new(&downstream_config(&config.sink.endpoint))
+            let downstream = GrpcTransport::new(&downstream_config(&config.sink))
                 .await
                 .map_err(|e| {
                     Error::Transport(format!(
@@ -366,11 +366,21 @@ fn leg_ended(
     })
 }
 
+/// The Push listener the previous stage pushes to.
+fn upstream_config(source: &SourceConfig) -> GrpcConfig {
+    GrpcConfig {
+        listen_tls: source.listen_tls.clone(),
+        ..GrpcConfig::server(&source.listen)
+    }
+}
+
 /// The client for the next stage's Push listener.
-fn downstream_config(endpoint: &str) -> GrpcConfig {
-    let mut config = GrpcConfig::client(endpoint);
-    config.send_timeout_ms = send_timeout_ms();
-    config
+fn downstream_config(sink: &SinkConfig) -> GrpcConfig {
+    GrpcConfig {
+        send_timeout_ms: send_timeout_ms(),
+        tls: sink.endpoint_tls.clone(),
+        ..GrpcConfig::client(&sink.endpoint)
+    }
 }
 
 /// How a listener holds the pushes it takes.
@@ -689,7 +699,7 @@ mod tests {
     /// rather than answered.
     #[test]
     fn the_deadlines_nest_intake_over_return_over_send() {
-        let send = Duration::from_millis(downstream_config("http://127.0.0.1:1").send_timeout_ms);
+        let send = Duration::from_millis(downstream_config(&SinkConfig::default()).send_timeout_ms);
         let (intake, ret) = (intake_hold(), return_hold());
         assert_eq!(send, Duration::from_millis(send_timeout_ms()));
         assert_eq!(
@@ -708,6 +718,50 @@ mod tests {
             ret > send,
             "a {send:?} send outlives the {ret:?} return hold"
         );
+    }
+
+    /// `source.listen_tls` and `sink.endpoint_tls` from the config file reach
+    /// scalo's listener and client configs, and neither is set by default.
+    #[test]
+    fn grpc_tls_sections_reach_the_transport_configs() {
+        use scalo::tls::{ClientTlsConfig, CryptoProfile, ServerTlsConfig, TrustChoice};
+
+        let yaml = "source:\n  transport: direct\n  listen: 0.0.0.0:6000\n  listen_tls:\n    \
+                    profile: cnsa2\n    cert_file: /etc/tls/tls.crt\n    key_file: /etc/tls/tls.key\n\
+                    sink:\n  transport: direct\n  endpoint: https://dfe-loader:6000\n  endpoint_tls:\n    \
+                    profile: cnsa2\n    trust: bundle\n    ca_paths: /etc/tls/ca.crt\n";
+        let config: Config =
+            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+
+        let upstream = upstream_config(&config.source);
+        assert_eq!(upstream.listen.as_deref(), Some("0.0.0.0:6000"));
+        assert_eq!(
+            upstream.listen_tls,
+            Some(ServerTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                ..ServerTlsConfig::from_files("/etc/tls/tls.crt", "/etc/tls/tls.key")
+            })
+        );
+
+        let downstream = downstream_config(&config.sink);
+        assert_eq!(
+            downstream.endpoint.as_deref(),
+            Some("https://dfe-loader:6000")
+        );
+        assert_eq!(downstream.send_timeout_ms, send_timeout_ms());
+        assert_eq!(
+            downstream.tls,
+            Some(ClientTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                trust: TrustChoice::Bundle,
+                ca_paths: vec!["/etc/tls/ca.crt".into()],
+                ..ClientTlsConfig::default()
+            })
+        );
+
+        let plaintext = Config::default();
+        assert_eq!(upstream_config(&plaintext.source).listen_tls, None);
+        assert_eq!(downstream_config(&plaintext.sink).tls, None);
     }
 
     /// A PushEvents is split so none outgrows what Vector's `vector` source
