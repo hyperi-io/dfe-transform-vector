@@ -44,9 +44,11 @@
         },
         "tls": {
           "enabled": false,
-          "ca_cert_file": null,
-          "cert_file": null,
-          "key_file": null,
+          "profile": "strong",
+          "trust": "native",
+          "ca_paths": [],
+          "client_cert_path": null,
+          "client_key_path": null,
           "skip_verify": false
         },
         "auto_offset_reset": "largest",
@@ -83,9 +85,11 @@
         },
         "tls": {
           "enabled": false,
-          "ca_cert_file": null,
-          "cert_file": null,
-          "key_file": null,
+          "profile": "strong",
+          "trust": "native",
+          "ca_paths": [],
+          "client_cert_path": null,
+          "client_key_path": null,
           "skip_verify": false
         },
         "buffer": {
@@ -272,9 +276,11 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "ca_cert_file": null,
-            "cert_file": null,
-            "key_file": null,
+            "profile": "strong",
+            "trust": "native",
+            "ca_paths": [],
+            "client_cert_path": null,
+            "client_key_path": null,
             "skip_verify": false
           }
         },
@@ -398,7 +404,7 @@
       }
     },
     "TlsConfig": {
-      "description": "TLS configuration for Kafka.",
+      "description": "Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage\nreads one shape. Vector's Kafka client takes the CA file and the client\npair. `generate::build_tls_block` says what reaches it.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -406,24 +412,34 @@
           "type": "boolean",
           "default": false
         },
-        "ca_cert_file": {
-          "description": "Path to CA certificate PEM file.",
+        "profile": {
+          "description": "`strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "strong"
+        },
+        "trust": {
+          "description": "`native` (default) or `bundle`, as scalo's `tls.trust`.",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM file for `trust: bundle`. Takes one path, or a list of one.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
           "type": [
             "string",
             "null"
           ],
           "default": null
         },
-        "cert_file": {
-          "description": "Path to client certificate PEM file (for mTLS).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_file": {
-          "description": "Path to client key PEM file (for mTLS).",
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`.",
           "type": [
             "string",
             "null"
@@ -435,7 +451,48 @@
           "type": "boolean",
           "default": false
         }
-      }
+      },
+      "additionalProperties": false
+    },
+    "CryptoProfile": {
+      "description": "A named TLS profile. `strong` is the default.",
+      "oneOf": [
+        {
+          "description": "TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,\nChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.",
+          "type": "string",
+          "const": "strong"
+        },
+        {
+          "description": "TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key\nexchange first: the cheapest profile that is still current.",
+          "type": "string",
+          "const": "commercial"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and\nML-DSA-87 signatures. The CNSA 2.0 shape.",
+          "type": "string",
+          "const": "cnsa2"
+        }
+      ]
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
     },
     "AcknowledgementsConfig": {
       "description": "The `acknowledgements` section of an ack-capable transport.\n\nWith `enabled: true` (the default) a source releases its acknowledgement --\na Kafka offset commit, a gRPC or HTTP response -- only once every piece of\nwork built from the record has been delivered, dead-lettered with the DLQ's\nconfirmation, or dropped by policy. A failed delivery withholds it, so the\nrecord is delivered again: duplicates are possible, loss is not.\n\nWith `enabled: false` the source acknowledges at receipt, before the record\nis processed: a crash or a failed delivery loses what was acknowledged.\n\n```yaml\nkafka:\n  acknowledgements:\n    enabled: true\n```",
@@ -513,9 +570,11 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "ca_cert_file": null,
-            "cert_file": null,
-            "key_file": null,
+            "profile": "strong",
+            "trust": "native",
+            "ca_paths": [],
+            "client_cert_path": null,
+            "client_key_path": null,
             "skip_verify": false
           }
         },

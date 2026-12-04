@@ -13,13 +13,14 @@
 //! scaling pressure.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use scalo::cli::CommonArgs;
 use scalo::kafka_config::{KafkaSource, ServiceRole};
+use scalo::tls::{CryptoProfile, TrustChoice};
 use scalo::transport::{AcknowledgementsConfig, KafkaConfig};
 
 use crate::Result;
@@ -125,20 +126,111 @@ impl SaslMechanism {
     }
 }
 
-/// TLS configuration for Kafka.
+/// Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage
+/// reads one shape. Vector's Kafka client takes the CA file and the client
+/// pair. `generate::build_tls_block` says what reaches it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
-    /// Path to CA certificate PEM file.
-    pub ca_cert_file: Option<String>,
-    /// Path to client certificate PEM file (for mTLS).
-    pub cert_file: Option<String>,
-    /// Path to client key PEM file (for mTLS).
-    pub key_file: Option<String>,
+    /// `strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`.
+    pub profile: CryptoProfile,
+    /// `native` (default) or `bundle`, as scalo's `tls.trust`.
+    pub trust: TrustChoice,
+    /// CA PEM file for `trust: bundle`. Takes one path, or a list of one.
+    #[serde(deserialize_with = "one_or_many")]
+    pub ca_paths: Vec<PathBuf>,
+    /// Client certificate PEM for mutual TLS, with `client_key_path`.
+    pub client_cert_path: Option<PathBuf>,
+    /// Client private key PEM for mutual TLS, with `client_cert_path`.
+    pub client_key_path: Option<PathBuf>,
     /// Skip hostname verification (dev/test only).
     pub skip_verify: bool,
+    /// Removed: `ca_paths`.
+    #[serde(default, skip_serializing, deserialize_with = "removed_ca_cert_file")]
+    #[schemars(skip)]
+    pub ca_cert_file: (),
+    /// Removed: `client_cert_path`.
+    #[serde(default, skip_serializing, deserialize_with = "removed_cert_file")]
+    #[schemars(skip)]
+    pub cert_file: (),
+    /// Removed: `client_key_path`.
+    #[serde(default, skip_serializing, deserialize_with = "removed_key_file")]
+    #[schemars(skip)]
+    pub key_file: (),
+}
+
+impl TlsConfig {
+    /// scalo's client `tls` section for this Kafka client, so scalo's Kafka
+    /// floor checks trust and the client pair as it does for its own clients.
+    #[must_use]
+    pub fn scalo_client(&self) -> scalo::tls_config::ClientTlsConfig {
+        scalo::tls_config::ClientTlsConfig {
+            profile: self.profile,
+            trust: self.trust,
+            ca_paths: self.ca_paths.clone(),
+            client_cert_path: self.client_cert_path.clone(),
+            client_key_path: self.client_key_path.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// One path or a list of paths, as scalo's `tls.ca_paths` reads.
+fn one_or_many<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(path) => vec![path],
+        OneOrMany::Many(paths) => paths,
+    })
+}
+
+fn removed_ca_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    refuse_removed_key(
+        deserializer,
+        "tls.ca_cert_file was removed: list the CA file in tls.ca_paths, with tls.trust: bundle",
+    )
+}
+
+fn removed_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    refuse_removed_key(
+        deserializer,
+        "tls.cert_file was removed: use tls.client_cert_path",
+    )
+}
+
+fn removed_key_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    refuse_removed_key(
+        deserializer,
+        "tls.key_file was removed: use tls.client_key_path",
+    )
+}
+
+/// Fail the load with `message` whenever a removed key is present.
+fn refuse_removed_key<'de, D>(deserializer: D, message: &str) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(<D::Error as serde::de::Error>::custom(message))
 }
 
 /// Message decoding configuration.
@@ -1164,6 +1256,7 @@ impl Config {
             }
         }
         Self::validate_sasl("source.sasl", &self.source.sasl)?;
+        Self::validate_tls("source.tls", &self.source.tls)?;
         Self::validate_librdkafka_options(
             "source",
             &self.source.librdkafka_options,
@@ -1250,6 +1343,7 @@ impl Config {
             }
         }
         Self::validate_sasl("sink.sasl", &self.sink.sasl)?;
+        Self::validate_tls("sink.tls", &self.sink.tls)?;
         Self::validate_buffer(&self.sink.buffer)?;
         Self::validate_librdkafka_options(
             "sink",
@@ -1468,6 +1562,37 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse the TLS shapes Vector's Kafka client cannot carry. Vector's
+    /// `ca_file` takes one file and replaces the OS store, so a list, and
+    /// `native` with a CA file, would trust less than the config says.
+    fn validate_tls(side: &str, tls: &TlsConfig) -> Result<()> {
+        if !tls.enabled {
+            return Ok(());
+        }
+        if tls.ca_paths.len() > 1 {
+            return Err(crate::Error::Validation(format!(
+                "{side}.ca_paths lists {} files, and Vector's Kafka ca_file takes one. \
+                 Concatenate the CA certificates into one PEM file and name that.",
+                tls.ca_paths.len()
+            )));
+        }
+        match (tls.trust, tls.ca_paths.is_empty()) {
+            (TrustChoice::Native, false) => Err(crate::Error::Validation(format!(
+                "{side}.trust: native with {side}.ca_paths: Vector's ca_file replaces the OS \
+                 store, so the CA would be the only root. Set {side}.trust: bundle to trust \
+                 exactly that CA."
+            ))),
+            (TrustChoice::Bundle, true) => Err(crate::Error::Validation(format!(
+                "{side}.trust: bundle needs a CA file in {side}.ca_paths"
+            ))),
+            (TrustChoice::Platform, _) => Err(crate::Error::Validation(format!(
+                "{side}.trust: platform is not taken by Vector's Kafka client: use native, or \
+                 bundle with a CA file"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     fn validate_sasl(prefix: &str, sasl: &SaslConfig) -> Result<()> {

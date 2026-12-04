@@ -225,7 +225,7 @@ fn credential_paths(config: &Config, published: &Path, output_dir: &Path) -> Vec
         [&config.source.tls, &config.sink.tls]
             .into_iter()
             .filter(|tls| tls.enabled)
-            .filter_map(|tls| tls.key_file.as_ref().map(PathBuf::from)),
+            .filter_map(|tls| tls.client_key_path.clone()),
     );
     paths
 }
@@ -777,7 +777,7 @@ mod tests {
             sasl.enabled = true;
             sasl.secret_dir = Some(kafka.to_string_lossy().into_owned());
             tls.enabled = true;
-            tls.key_file = Some(data.join("client.key").to_string_lossy().into_owned());
+            tls.client_key_path = Some(data.join("client.key"));
 
             let out = work.path().join("out");
             match (assemble(&config, &out), refused) {
