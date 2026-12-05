@@ -39,6 +39,10 @@ dfe_source: "my_source"
 # source:
 #   transport: "bus"                   # bus | direct
 #   listen: "0.0.0.0:6000"             # direct only: the Push listener address
+#   listen_tls:                        # direct only: unset serves plaintext
+#     profile: "cnsa2"
+#     cert_file: "/etc/tls/tls.crt"
+#     key_file: "/etc/tls/tls.key"
 #   brokers:
 #     - "localhost:9092"
 #   topics:
@@ -82,6 +86,10 @@ dfe_source: "my_source"
 # sink:
 #   transport: "bus"                   # bus | direct
 #   endpoint: "http://dfe-loader:6000" # direct only: where the records go next
+#   endpoint_tls:                      # direct only: for an https:// endpoint
+#     profile: "cnsa2"
+#     trust: "bundle"
+#     ca_paths: "/etc/tls/ca.crt"
 #   brokers:
 #     - "localhost:9092"
 #   topic: "enriched_events_land"

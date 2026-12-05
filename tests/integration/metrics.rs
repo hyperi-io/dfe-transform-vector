@@ -211,6 +211,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
 
     let manager = metrics_manager();
     let metrics = WrapperMetrics::register(manager, "counter-test");
+    let restarts_before = counter_in(&manager.render(), "dfe_restarts_total");
 
     let vector_config = VectorConfig {
         binary: "/nonexistent/vector-binary-for-test".to_string(),
@@ -245,29 +246,40 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
         .await;
     });
 
-    // Let it cycle through several crash -> restart iterations.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait for the first re-spawn instead of a fixed window. A 120 ms sleep
+    // can end before the 15 ms backoff fires, when the test thread is starved.
+    let started = std::time::Instant::now();
+    while counter_in(&manager.render(), "dfe_restarts_total") <= restarts_before {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no re-spawn within 10 s of the first crash:\n{}",
+            manager.render()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 
     // Process-shared global recorder: assert non-zero, not an exact value.
     let output = manager.render();
-    let counter_value = |name: &str| -> f64 {
-        output
-            .lines()
-            .find(|l| l.starts_with(name) && !l.starts_with("# "))
-            .and_then(|l| l.rsplit(' ').next())
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
     assert!(
-        counter_value("dfe_crashes_total") >= 1.0,
+        counter_in(&output, "dfe_crashes_total") >= 1.0,
         "crashes_total should be >= 1 after spawn failures, got:\n{output}"
     );
     assert!(
-        counter_value("dfe_restarts_total") >= 1.0,
+        counter_in(&output, "dfe_restarts_total") >= 1.0,
         "restarts_total should be >= 1 after re-spawns, got:\n{output}"
     );
+}
+
+/// The value of the first sample line named `name`, 0 when there is none.
+fn counter_in(output: &str, name: &str) -> f64 {
+    output
+        .lines()
+        .find(|l| l.starts_with(name) && !l.starts_with("# "))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------

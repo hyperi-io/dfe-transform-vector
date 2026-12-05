@@ -1423,11 +1423,16 @@ fn config_with_all_fields_populated_validates() {
             librdkafka_options: [("debug".into(), "consumer".into())].into(),
             transport: Transport::Bus,
             listen: "0.0.0.0:6000".into(),
+            listen_tls: Some(scalo::tls::ServerTlsConfig::from_files(
+                "/etc/tls/tls.crt",
+                "/etc/tls/tls.key",
+            )),
             acknowledgements: scalo::transport::AcknowledgementsConfig::new(false),
         },
         sink: SinkConfig {
             transport: Transport::Bus,
-            endpoint: "http://dfe-loader:6000".into(),
+            endpoint: "https://dfe-loader:6000".into(),
+            endpoint_tls: Some(scalo::tls::ClientTlsConfig::default()),
             brokers: vec!["kafka-1:9092".into()],
             topic: "enriched_load".into(),
             dlq_topic: "enriched_dlq".into(),

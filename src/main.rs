@@ -258,7 +258,7 @@ async fn main() {
     }
 
     // Delegate to standard ServiceApp lifecycle (logging -> config -> run_service)
-    if let Err(e) = scalo::cli::run_app(app).await {
+    if let Err(e) = Box::pin(scalo::cli::run_app(app)).await {
         eprintln!("fatal: {e}");
         std::process::exit(1);
     }
