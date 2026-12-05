@@ -594,26 +594,6 @@
       },
       "additionalProperties": false
     },
-    "CryptoProfile": {
-      "description": "A named TLS profile. `standard` is the default.",
-      "oneOf": [
-        {
-          "description": "TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid\npost-quantum key exchange first with a classical fallback.",
-          "type": "string",
-          "const": "standard"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.",
-          "type": "string",
-          "const": "cnsa2"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with\nno classical fallback. The CNSA 2.0 TLS 1.3 profile.",
-          "type": "string",
-          "const": "cnsa2-strict"
-        }
-      ]
-    },
     "TrustChoice": {
       "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
       "oneOf": [
@@ -841,26 +821,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "TrustChoice": {
-      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
-      "oneOf": [
-        {
-          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
-          "type": "string",
-          "const": "native"
-        },
-        {
-          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
-          "type": "string",
-          "const": "platform"
-        },
-        {
-          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
-          "type": "string",
-          "const": "bundle"
-        }
-      ]
     },
     "SpkiPin": {
       "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
