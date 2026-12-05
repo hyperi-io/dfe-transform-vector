@@ -25,6 +25,7 @@
       "default": {
         "transport": "bus",
         "listen": "0.0.0.0:6000",
+        "listen_tls": null,
         "brokers": [
           "localhost:9092"
         ],
@@ -66,6 +67,7 @@
       "default": {
         "transport": "bus",
         "endpoint": "http://dfe-loader:6000",
+        "endpoint_tls": null,
         "brokers": [
           "localhost:9092"
         ],
@@ -224,6 +226,18 @@
           "type": "string",
           "default": "0.0.0.0:6000"
         },
+        "listen_tls": {
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "brokers": {
           "description": "Kafka bootstrap servers.",
           "type": "array",
@@ -350,6 +364,132 @@
         }
       ]
     },
+    "ServerTlsConfig": {
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: standard\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "standard"
+        },
+        "cert_file": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cert_secret": {
+          "description": "Secret spec for the PEM certificate chain.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_file": {
+          "description": "PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_secret": {
+          "description": "Secret spec for the PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ca_files": {
+          "description": "PEM CA files client certificates must chain to. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "ca_secret": {
+          "description": "Secret spec for the PEM CA bundle.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_auth": {
+          "description": "Whether clients are asked for a certificate. Default `none`.",
+          "$ref": "#/$defs/ClientAuth",
+          "default": "none"
+        },
+        "reload_interval_secs": {
+          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "handshake_timeout_ms": {
+          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "CryptoProfile": {
+      "description": "A named TLS profile. `standard` is the default.",
+      "oneOf": [
+        {
+          "description": "TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid\npost-quantum key exchange first with a classical fallback.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.",
+          "type": "string",
+          "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with\nno classical fallback. The CNSA 2.0 TLS 1.3 profile.",
+          "type": "string",
+          "const": "cnsa2-strict"
+        }
+      ]
+    },
+    "ClientAuth": {
+      "description": "Whether a server asks clients for a certificate.",
+      "oneOf": [
+        {
+          "description": "No client certificate is asked for.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "A client certificate is checked against the CA when one is presented.",
+          "type": "string",
+          "const": "optional"
+        },
+        {
+          "description": "Every client presents a certificate that chains to the CA.",
+          "type": "string",
+          "const": "required"
+        }
+      ]
+    },
     "DecodingConfig": {
       "description": "Message decoding configuration.",
       "type": "object",
@@ -462,6 +602,18 @@
           "type": "string",
           "default": "http://dfe-loader:6000"
         },
+        "endpoint_tls": {
+          "description": "Client TLS for an `https://` `endpoint`: scalo's client `tls` section.\nAn `https://` endpoint with none takes scalo's defaults, and a section\nbeside an `http://` endpoint is refused at startup.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "brokers": {
           "description": "Kafka bootstrap servers.",
           "type": "array",
@@ -561,6 +713,115 @@
           "default": {}
         }
       }
+    },
+    "ClientTlsConfig": {
+      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile\nsettings, such as `allow_tls12`, live in the `tls.profiles` cascade\nsection.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "standard"
+        },
+        "trust": {
+          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pin_sha256": {
+          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpkiPin"
+          },
+          "default": []
+        },
+        "server_name": {
+          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_share": {
+          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
+          "$ref": "#/$defs/KeyShare",
+          "default": "profile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
+    },
+    "SpkiPin": {
+      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
+    },
+    "KeyShare": {
+      "description": "Which key share a client sends first.",
+      "oneOf": [
+        {
+          "description": "The profile's order: a post-quantum group first where it has one.",
+          "type": "string",
+          "const": "profile"
+        },
+        {
+          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
+          "type": "string",
+          "const": "classical"
+        }
+      ]
     },
     "BufferConfig": {
       "description": "Buffer configuration for Vector sinks.\n\nSupports two modes:\n- `memory`: in-memory buffer (default), configured by `max_events`\n- `disk`: persistent disk buffer, configured by `max_size` (bytes, min ~256 MiB)",
