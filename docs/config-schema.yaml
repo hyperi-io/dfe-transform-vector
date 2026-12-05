@@ -72,9 +72,11 @@ properties:
         secret_dir: null
       tls:
         enabled: false
-        ca_cert_file: null
-        cert_file: null
-        key_file: null
+        profile: standard
+        trust: native
+        ca_paths: []
+        client_cert_path: null
+        client_key_path: null
         skip_verify: false
       auto_offset_reset: largest
       session_timeout_ms: 30000
@@ -106,9 +108,11 @@ properties:
         secret_dir: null
       tls:
         enabled: false
-        ca_cert_file: null
-        cert_file: null
-        key_file: null
+        profile: standard
+        trust: native
+        ca_paths: []
+        client_cert_path: null
+        client_key_path: null
         skip_verify: false
       buffer:
         type: memory
@@ -270,9 +274,11 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          ca_cert_file: null
-          cert_file: null
-          key_file: null
+          profile: standard
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
           skip_verify: false
       auto_offset_reset:
         description: "Auto offset reset: `largest` (default) or `smallest`."
@@ -512,27 +518,38 @@ $defs:
         - "null"
         default: null
   TlsConfig:
-    description: TLS configuration for Kafka.
+    description: |-
+      Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage
+      reads one shape. Vector's Kafka client takes the CA file and the client
+      pair. `generate::build_tls_block` says what reaches it.
     type: object
     properties:
       enabled:
         description: Enable TLS.
         type: boolean
         default: false
-      ca_cert_file:
-        description: Path to CA certificate PEM file.
+      profile:
+        description: "`strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`."
+        $ref: "#/$defs/CryptoProfile"
+        default: standard
+      trust:
+        description: "`native` (default) or `bundle`, as scalo's `tls.trust`."
+        $ref: "#/$defs/TrustChoice"
+        default: native
+      ca_paths:
+        description: "CA PEM file for `trust: bundle`. Takes one path, or a list of one."
+        type: array
+        items:
+          type: string
+        default: []
+      client_cert_path:
+        description: Client certificate PEM for mutual TLS, with `client_key_path`.
         type:
         - string
         - "null"
         default: null
-      cert_file:
-        description: Path to client certificate PEM file (for mTLS).
-        type:
-        - string
-        - "null"
-        default: null
-      key_file:
-        description: Path to client key PEM file (for mTLS).
+      client_key_path:
+        description: Client private key PEM for mutual TLS, with `client_cert_path`.
         type:
         - string
         - "null"
@@ -541,6 +558,27 @@ $defs:
         description: Skip hostname verification (dev/test only).
         type: boolean
         default: false
+    additionalProperties: false
+  TrustChoice:
+    description: |-
+      Which certificates a client accepts a server's certificate from.
+
+      Every choice trusts the CA files given beside it, and `bundle` trusts
+      nothing else.
+    oneOf:
+    - description: |-
+        The OS root store, read through `rustls-native-certs` and checked by
+        rustls.
+      type: string
+      const: native
+    - description: |-
+        The OS verifier, through `rustls-platform-verifier`, so Windows and
+        macOS apply their own policy and revocation checks.
+      type: string
+      const: platform
+    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
+      type: string
+      const: bundle
   AcknowledgementsConfig:
     description: |-
       The `acknowledgements` section of an ack-capable transport.
@@ -634,9 +672,11 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          ca_cert_file: null
-          cert_file: null
-          key_file: null
+          profile: standard
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
           skip_verify: false
       buffer:
         description: Sink buffer configuration.
@@ -744,26 +784,6 @@ $defs:
         $ref: "#/$defs/KeyShare"
         default: profile
     additionalProperties: false
-  TrustChoice:
-    description: |-
-      Which certificates a client accepts a server's certificate from.
-
-      Every choice trusts the CA files given beside it, and `bundle` trusts
-      nothing else.
-    oneOf:
-    - description: |-
-        The OS root store, read through `rustls-native-certs` and checked by
-        rustls.
-      type: string
-      const: native
-    - description: |-
-        The OS verifier, through `rustls-platform-verifier`, so Windows and
-        macOS apply their own policy and revocation checks.
-      type: string
-      const: platform
-    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
-      type: string
-      const: bundle
   SpkiPin:
     description: >-
       SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex

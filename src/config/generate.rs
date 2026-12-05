@@ -883,6 +883,7 @@ pub fn kafka_client_config(
             .unwrap_or("PLAINTEXT")
             .to_string(),
         sasl_mechanism: sasl_mechanism(sasl),
+        tls: tls.scalo_client(),
         librdkafka_overrides,
         ..Default::default()
     }
@@ -982,14 +983,16 @@ fn build_tls_block(tls: &super::loader::TlsConfig) -> Value {
     let mut m = Mapping::new();
     m.insert(key("enabled"), Value::Bool(true));
 
-    if let Some(ref ca) = tls.ca_cert_file {
-        m.insert(key("ca_file"), val(ca));
+    // Vector's ca_file takes one file. loader::validate_tls refuses a list and
+    // a `native` trust with a CA file, so only a single file reaches here.
+    if let [ca] = tls.ca_paths.as_slice() {
+        m.insert(key("ca_file"), val(&ca.to_string_lossy()));
     }
-    if let Some(ref cert) = tls.cert_file {
-        m.insert(key("crt_file"), val(cert));
+    if let Some(cert) = &tls.client_cert_path {
+        m.insert(key("crt_file"), val(&cert.to_string_lossy()));
     }
-    if let Some(ref key_file) = tls.key_file {
-        m.insert(key("key_file"), val(key_file));
+    if let Some(key_file) = &tls.client_key_path {
+        m.insert(key("key_file"), val(&key_file.to_string_lossy()));
     }
     if tls.skip_verify {
         m.insert(key("verify_certificate"), Value::Bool(false));
@@ -1716,6 +1719,53 @@ mod tests {
         assert!(text.contains("verify_hostname: false"));
         // librdkafka option
         assert!(text.contains("enable.ssl.certificate.verification: \"false\""));
+    }
+
+    #[test]
+    fn source_tls_in_scalo_shape_reaches_vector_and_the_kafka_client() {
+        let tls: TlsConfig = scalo::yaml::from_str(
+            "enabled: true\ntrust: bundle\nca_paths: /etc/tls/ca.pem\n\
+             client_cert_path: /etc/tls/client.pem\nclient_key_path: /etc/tls/client.key\n",
+            "tls.yaml",
+            scalo::yaml::Profile::Trusted,
+        )
+        .unwrap();
+        let source = SourceConfig {
+            tls: tls.clone(),
+            ..Default::default()
+        };
+
+        let yaml = generate_source_yaml(&source, &BridgeConfig::default());
+        let text = scalo::yaml::to_string(&yaml).unwrap();
+        assert!(text.contains("ca_file: /etc/tls/ca.pem"), "{text}");
+        assert!(text.contains("crt_file: /etc/tls/client.pem"), "{text}");
+        assert!(text.contains("key_file: /etc/tls/client.key"), "{text}");
+
+        let client = kafka_client_config(&[], &SaslConfig::default(), &tls, &BTreeMap::new());
+        assert_eq!(client.tls, tls.scalo_client());
+        assert_eq!(
+            client.tls.ca_paths,
+            vec![std::path::PathBuf::from("/etc/tls/ca.pem")]
+        );
+        assert_eq!(client.security_protocol, "SSL");
+    }
+
+    #[test]
+    fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
+        for (old, new) in [
+            ("ca_cert_file: /etc/tls/ca.pem", "tls.ca_paths"),
+            ("cert_file: /etc/tls/client.pem", "tls.client_cert_path"),
+            ("key_file: /etc/tls/client.key", "tls.client_key_path"),
+        ] {
+            let err = scalo::yaml::from_str::<TlsConfig>(
+                &format!("enabled: true\n{old}\n"),
+                "tls.yaml",
+                scalo::yaml::Profile::Trusted,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(new), "{old}: {err}");
+        }
     }
 
     #[test]

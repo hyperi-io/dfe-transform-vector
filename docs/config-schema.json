@@ -45,9 +45,11 @@
         },
         "tls": {
           "enabled": false,
-          "ca_cert_file": null,
-          "cert_file": null,
-          "key_file": null,
+          "profile": "standard",
+          "trust": "native",
+          "ca_paths": [],
+          "client_cert_path": null,
+          "client_key_path": null,
           "skip_verify": false
         },
         "auto_offset_reset": "largest",
@@ -85,9 +87,11 @@
         },
         "tls": {
           "enabled": false,
-          "ca_cert_file": null,
-          "cert_file": null,
-          "key_file": null,
+          "profile": "standard",
+          "trust": "native",
+          "ca_paths": [],
+          "client_cert_path": null,
+          "client_key_path": null,
           "skip_verify": false
         },
         "buffer": {
@@ -286,9 +290,11 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "ca_cert_file": null,
-            "cert_file": null,
-            "key_file": null,
+            "profile": "standard",
+            "trust": "native",
+            "ca_paths": [],
+            "client_cert_path": null,
+            "client_key_path": null,
             "skip_verify": false
           }
         },
@@ -538,7 +544,7 @@
       }
     },
     "TlsConfig": {
-      "description": "TLS configuration for Kafka.",
+      "description": "Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage\nreads one shape. Vector's Kafka client takes the CA file and the client\npair. `generate::build_tls_block` says what reaches it.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -546,24 +552,34 @@
           "type": "boolean",
           "default": false
         },
-        "ca_cert_file": {
-          "description": "Path to CA certificate PEM file.",
+        "profile": {
+          "description": "`strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "standard"
+        },
+        "trust": {
+          "description": "`native` (default) or `bundle`, as scalo's `tls.trust`.",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM file for `trust: bundle`. Takes one path, or a list of one.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
           "type": [
             "string",
             "null"
           ],
           "default": null
         },
-        "cert_file": {
-          "description": "Path to client certificate PEM file (for mTLS).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_file": {
-          "description": "Path to client key PEM file (for mTLS).",
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`.",
           "type": [
             "string",
             "null"
@@ -575,7 +591,28 @@
           "type": "boolean",
           "default": false
         }
-      }
+      },
+      "additionalProperties": false
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
     },
     "AcknowledgementsConfig": {
       "description": "The `acknowledgements` section of an ack-capable transport.\n\nWith `enabled: true` (the default) a source releases its acknowledgement --\na Kafka offset commit, a gRPC or HTTP response -- only once every piece of\nwork built from the record has been delivered, dead-lettered with the DLQ's\nconfirmation, or dropped by policy. A failed delivery withholds it, so the\nrecord is delivered again: duplicates are possible, loss is not.\n\nWith `enabled: false` the source acknowledges at receipt, before the record\nis processed: a crash or a failed delivery loses what was acknowledged.\n\n```yaml\nkafka:\n  acknowledgements:\n    enabled: true\n```",
@@ -665,9 +702,11 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "ca_cert_file": null,
-            "cert_file": null,
-            "key_file": null,
+            "profile": "standard",
+            "trust": "native",
+            "ca_paths": [],
+            "client_cert_path": null,
+            "client_key_path": null,
             "skip_verify": false
           }
         },
@@ -782,26 +821,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "TrustChoice": {
-      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
-      "oneOf": [
-        {
-          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
-          "type": "string",
-          "const": "native"
-        },
-        {
-          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
-          "type": "string",
-          "const": "platform"
-        },
-        {
-          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
-          "type": "string",
-          "const": "bundle"
-        }
-      ]
     },
     "SpkiPin": {
       "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",

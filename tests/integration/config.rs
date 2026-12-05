@@ -1409,10 +1409,11 @@ fn config_with_all_fields_populated_validates() {
             },
             tls: TlsConfig {
                 enabled: true,
-                ca_cert_file: Some("/etc/ssl/ca.pem".into()),
-                cert_file: Some("/etc/ssl/client.pem".into()),
-                key_file: Some("/etc/ssl/client.key".into()),
-                skip_verify: false,
+                trust: scalo::tls::TrustChoice::Bundle,
+                ca_paths: vec!["/etc/ssl/ca.pem".into()],
+                client_cert_path: Some("/etc/ssl/client.pem".into()),
+                client_key_path: Some("/etc/ssl/client.key".into()),
+                ..Default::default()
             },
             auto_offset_reset: "smallest".into(),
             session_timeout_ms: 45000,
