@@ -71,7 +71,7 @@ properties:
         secret_dir: null
       tls:
         enabled: false
-        profile: strong
+        profile: standard
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -106,7 +106,7 @@ properties:
         secret_dir: null
       tls:
         enabled: false
-        profile: strong
+        profile: standard
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -263,7 +263,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: strong
+          profile: standard
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -405,7 +405,7 @@ $defs:
       profile:
         description: "`strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`."
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       trust:
         description: "`native` (default) or `bundle`, as scalo's `tls.trust`."
         $ref: "#/$defs/TrustChoice"
@@ -434,23 +434,23 @@ $defs:
         default: false
     additionalProperties: false
   CryptoProfile:
-    description: A named TLS profile. `strong` is the default.
+    description: A named TLS profile. `standard` is the default.
     oneOf:
     - description: |-
-        TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,
-        ChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.
+        TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid
+        post-quantum key exchange first with a classical fallback.
       type: string
-      const: strong
+      const: standard
     - description: |-
-        TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key
-        exchange first: the cheapest profile that is still current.
-      type: string
-      const: commercial
-    - description: |-
-        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and
-        ML-DSA-87 signatures. The CNSA 2.0 shape.
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then
+        P-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.
       type: string
       const: cnsa2
+    - description: |-
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with
+        no classical fallback. The CNSA 2.0 TLS 1.3 profile.
+      type: string
+      const: cnsa2-strict
   TrustChoice:
     description: |-
       Which certificates a client accepts a server's certificate from.
@@ -555,7 +555,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: strong
+          profile: standard
           trust: native
           ca_paths: []
           client_cert_path: null
