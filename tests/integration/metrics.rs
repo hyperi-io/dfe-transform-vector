@@ -236,6 +236,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
         let _ = run_lifecycle(
             &vector_config,
             &dir,
+            None,
             &lc,
             &backoff,
             pid,

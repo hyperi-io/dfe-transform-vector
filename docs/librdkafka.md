@@ -33,6 +33,10 @@ A few keys are derived from the big dials and written after the merge, so `librd
 | `security.protocol` | `{source,sink}.sasl.enabled` + `.tls.enabled` | either is on |
 | `sasl.mechanism` | `{source,sink}.sasl.mechanism` | SASL is on |
 | `enable.ssl.certificate.verification` | `{source,sink}.tls.skip_verify` | TLS is on and verification is skipped |
+| `ssl.cipher.suites` | `{source,sink}.tls.profile` | TLS is on |
+| `ssl.curves.list`, `ssl.sigalgs.list` | `{source,sink}.tls.profile` | TLS is on and the profile is `cnsa2` or `cnsa2-strict` |
+
+librdkafka has no key for the TLS version floor, so the supervisor writes the profile's floor to `<config_dir>.openssl.cnf` and starts Vector with `OPENSSL_CONF` naming it. One file covers the whole Vector process, so `config-check` rejects a source and sink with TLS on whose profiles need different floors. One side on TLS, or both on the same profile, is fine.
 
 `config-check` rejects a config that sets one of these in `librdkafka_options`, and names the big dial that owns the key. With SASL off nothing derives `sasl.mechanism`, so setting it by hand there is allowed. Any other key can be set per instance, bar two checks. `config-check` rejects `enable.auto.offset.store: true` in any layer of the source consumer's options, the central profile included, because librdkafka would then store offsets at fetch, before the sink acknowledges. The client config built from each endpoint's brokers, SASL, TLS and `librdkafka_options` must pass scalo's Kafka security floor.
 

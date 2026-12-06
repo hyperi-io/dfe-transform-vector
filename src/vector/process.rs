@@ -12,7 +12,7 @@
 //! stdout/stderr for log pass-through, and provides signal forwarding
 //! and crash recovery with exponential backoff.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ pub const SPAWN_SETTLE: Duration = Duration::from_millis(500);
 
 use super::lifecycle::{Lifecycle, State};
 use crate::Result;
-use crate::config::VectorConfig;
+use crate::config::{Config, VectorConfig};
 
 /// Backoff configuration for crash recovery.
 #[derive(Debug, Clone)]
@@ -111,14 +111,62 @@ async fn sleep_unless_shutdown(wait: Duration, shutdown: &mut tokio::sync::watch
     }
 }
 
+/// The OpenSSL floor file for Vector: `<config_dir>.openssl.cnf`, beside the
+/// assembled config on the same writable path.
+///
+/// # Errors
+///
+/// [`crate::Error::Config`] when `config_dir` names no directory to write beside.
+pub fn openssl_floor_path(config_dir: &Path) -> Result<PathBuf> {
+    let name = config_dir.file_name().ok_or_else(|| {
+        crate::Error::Config(format!(
+            "vector.config_dir {} names no directory to write the OpenSSL floor beside",
+            config_dir.display()
+        ))
+    })?;
+    let mut floor = name.to_os_string();
+    floor.push(".openssl.cnf");
+    Ok(config_dir.with_file_name(floor))
+}
+
+/// Write the OpenSSL floor Vector's Kafka clients run on, and return its path
+/// for Vector's `OPENSSL_CONF`, or `None` when no Kafka side has TLS on.
+///
+/// Vector runs its own librdkafka, so scalo never writes this floor for it.
+///
+/// # Errors
+///
+/// The `tls.profiles` section can't be read, or the file can't be written.
+pub fn write_openssl_floor(config: &Config, config_dir: &Path) -> Result<Option<PathBuf>> {
+    let floor = crate::config::generate::kafka_openssl_floor(&config.source, &config.sink)
+        .map_err(crate::Error::Validation)?;
+    let Some((profile, allow_tls12)) = floor else {
+        return Ok(None);
+    };
+    let path = openssl_floor_path(config_dir)?;
+    scalo::transport::kafka::write_openssl_floor(profile, allow_tls12, Some(&path))
+        .map(Some)
+        .map_err(|e| {
+            crate::Error::Vector(format!(
+                "failed to write Vector's OpenSSL floor {}: {e}",
+                path.display()
+            ))
+        })
+}
+
 /// Spawn Vector as a child process.
 ///
 /// stdout/stderr are inherited, so Vector's logs pass through to pod stdout.
+/// Vector takes `openssl_conf` as its `OPENSSL_CONF`.
 ///
 /// # Errors
 ///
 /// Returns [`crate::Error::Vector`] when the process cannot be spawned.
-pub fn spawn_vector(vector_config: &VectorConfig, config_dir: &Path) -> Result<Child> {
+pub fn spawn_vector(
+    vector_config: &VectorConfig,
+    config_dir: &Path,
+    openssl_conf: Option<&Path>,
+) -> Result<Child> {
     info!(
         binary = %vector_config.binary,
         config_dir = %config_dir.display(),
@@ -137,6 +185,10 @@ pub fn spawn_vector(vector_config: &VectorConfig, config_dir: &Path) -> Result<C
     // Data directory (Vector has no --data-dir CLI flag, only the env var)
     if !vector_config.data_dir.is_empty() {
         cmd.env("VECTOR_DATA_DIR", &vector_config.data_dir);
+    }
+
+    if let Some(conf) = openssl_conf {
+        cmd.env("OPENSSL_CONF", conf);
     }
 
     cmd.stdout(Stdio::inherit())
@@ -208,6 +260,7 @@ pub fn reload_vector(child: &Child) -> Result<()> {
 pub async fn run_lifecycle(
     vector_config: &VectorConfig,
     config_dir: &Path,
+    openssl_conf: Option<&Path>,
     lifecycle: &Lifecycle,
     backoff: &BackoffConfig,
     vector_pid: Arc<Mutex<Option<u32>>>,
@@ -236,7 +289,7 @@ pub async fn run_lifecycle(
         spawned_once = true;
 
         lifecycle.set(State::Starting);
-        let mut child = match spawn_vector(vector_config, config_dir) {
+        let mut child = match spawn_vector(vector_config, config_dir, openssl_conf) {
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, "failed to spawn Vector");
@@ -443,7 +496,7 @@ mod tests {
         crate::config::validate::vector_validate(&config, &config_dir)
             .await
             .unwrap();
-        spawn_vector(&config, &config_dir)
+        spawn_vector(&config, &config_dir, None)
             .unwrap()
             .wait()
             .await
@@ -460,6 +513,74 @@ mod tests {
                 seen.contains("PROBE_OPERATOR_VARIABLE=kept"),
                 "the {argv0} run lost the rest of the environment"
             );
+        }
+    }
+
+    /// A Kafka side on TLS gets its profile's OpenSSL floor written beside the
+    /// assembled config, and with none on TLS no file is written.
+    #[test]
+    fn the_openssl_floor_is_written_beside_the_config_for_kafka_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let mut config = Config::default();
+        assert_eq!(write_openssl_floor(&config, &config_dir).unwrap(), None);
+        assert!(!openssl_floor_path(&config_dir).unwrap().exists());
+
+        config.sink.tls.enabled = true;
+        config.sink.tls.profile = scalo::tls::CryptoProfile::Cnsa2;
+        let floor = write_openssl_floor(&config, &config_dir)
+            .unwrap()
+            .expect("a floor with TLS on");
+        assert_eq!(floor, dir.path().join("config.openssl.cnf"));
+        let text = std::fs::read_to_string(&floor).unwrap();
+        for line in [
+            "MinProtocol = TLSv1.3",
+            "Ciphersuites = TLS_AES_256_GCM_SHA384",
+            "Groups = MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+
+    /// Vector runs with the floor file as its `OPENSSL_CONF`, and with no floor
+    /// keeps the one it inherits.
+    #[tokio::test]
+    async fn vector_takes_the_openssl_floor_as_its_openssl_conf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        let seen = dir.path().join("env.txt");
+        let script = dir.path().join("vector");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nenv > \"{}\"\n", seen.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = VectorConfig {
+            binary: script.to_string_lossy().into_owned(),
+            ..VectorConfig::default()
+        };
+        let floor = openssl_floor_path(&config_dir).unwrap();
+        let inherited = std::env::var("OPENSSL_CONF").ok();
+
+        for (given, want) in [
+            (Some(floor.as_path()), Some(floor.display().to_string())),
+            (None, inherited),
+        ] {
+            spawn_vector(&config, &config_dir, given)
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            let env = std::fs::read_to_string(&seen).unwrap();
+            let conf = env
+                .lines()
+                .find_map(|line| line.strip_prefix("OPENSSL_CONF="))
+                .map(String::from);
+            assert_eq!(conf, want, "given {given:?}");
         }
     }
 

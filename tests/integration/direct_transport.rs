@@ -150,7 +150,7 @@ async fn a_record_pushed_at_the_listener_comes_out_the_sink_transformed() {
     // Assemble and start Vector on the generated config.
     let config_dir = std::path::PathBuf::from(&config.vector.config_dir);
     assembler::assemble(&config, &config_dir).expect("assemble");
-    let mut vector = spawn_vector(&config.vector, &config_dir).expect("spawn Vector");
+    let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
 
     // The bridge binds both listeners. Vector binds the middle one.
     let bridge = Bridge::build(&config, BridgeRuntime::default())
@@ -994,7 +994,7 @@ async fn a_direct_config_validates_and_starts_with_nothing_on_the_bridge() {
         .await
         .expect("the startup vector validate must pass before the bridge is bound");
 
-    let mut vector = spawn_vector(&config.vector, &config_dir).expect("spawn Vector");
+    let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
     wait_for_port(&config.bridge.to_vector).await;
     // Vector runs its sinks' health checks as it starts.
     tokio::time::sleep(Duration::from_secs(2)).await;

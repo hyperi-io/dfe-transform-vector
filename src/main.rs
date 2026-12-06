@@ -57,7 +57,7 @@ const COMMIT: &str = match option_env!("GIT_COMMIT") {
 /// refused block after shutdown, with room for the last send.
 const BRIDGE_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 use dfe_transform_vector::vector::lifecycle::State;
-use dfe_transform_vector::vector::{BackoffConfig, Lifecycle, run_lifecycle};
+use dfe_transform_vector::vector::{BackoffConfig, Lifecycle, run_lifecycle, write_openssl_floor};
 
 /// dfe-transform-vector: Kafka-to-Kafka transform pipelines powered by Vector.dev.
 #[derive(Parser, Debug)]
@@ -315,6 +315,8 @@ async fn run_transform_service(
     vector_validate(&config.vector, &config_dir).await?;
     info!("Vector config validation passed");
 
+    let openssl_conf = write_openssl_floor(&config, &config_dir)?;
+
     // After assembly, so it sees the operator's transforms and sinks too -- the
     // Helm-time guard only knows about our own sink.buffer.
     warn_if_disk_buffer_is_ephemeral(&config_dir, &config.vector);
@@ -507,6 +509,7 @@ async fn run_transform_service(
     let result = run_lifecycle(
         &config.vector,
         &config_dir,
+        openssl_conf.as_deref(),
         &lifecycle,
         &backoff,
         vector_pid.clone(),

@@ -317,6 +317,17 @@ async fn filebeat_cases_round_trip_through_vector() {
         );
         return;
     }
+    if fb::cases_yaml().is_none() {
+        common::require_service_in_ci(
+            "dfe-transform-vrl tests/fixtures/filebeat/cases.yaml",
+            "the cases grade this test, and CI clones the repo beside this one",
+        );
+        eprintln!(
+            "SKIP: the dfe-transform-vrl checkout has no tests/fixtures/filebeat/cases.yaml. \
+             Update it, or point DFE_TRANSFORM_VRL_DIR at one that has it."
+        );
+        return;
+    }
     let Some(vector_binary) = common::vector_binary_path() else {
         common::require_service_in_ci("Vector binary", "scripts/fetch-vector.sh found nothing");
         eprintln!("SKIP: no Vector binary (run scripts/fetch-vector.sh)");
