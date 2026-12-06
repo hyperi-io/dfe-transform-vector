@@ -180,7 +180,7 @@ pub fn contract() -> DeploymentContract {
             WritablePath::new("run", "/var/run/vector"),
         ],
         termination_grace_seconds: 90,
-        // No rdkafka client runs here, and the Vector child must not inherit an OpenSSL floor.
+        // No rdkafka client runs here, and the supervisor writes the Vector child's floor itself.
         openssl_conf: String::new(),
         resources: ResourcesContract {
             requests: ResourceList {
@@ -485,7 +485,14 @@ mod tests {
         let c = contract();
         assert!(c.security.read_only_root_filesystem);
         let vector = crate::config::Config::default().vector;
-        for dir in [&vector.data_dir, &vector.config_dir] {
+        let floor =
+            crate::vector::openssl_floor_path(std::path::Path::new(&vector.config_dir)).unwrap();
+        let floor = floor.to_string_lossy().into_owned();
+        for dir in [
+            vector.data_dir.as_str(),
+            vector.config_dir.as_str(),
+            floor.as_str(),
+        ] {
             assert!(
                 c.writable_paths
                     .iter()

@@ -1371,6 +1371,8 @@ impl Config {
                 ),
             )?;
         }
+        super::generate::kafka_openssl_floor(&self.source, &self.sink)
+            .map_err(crate::Error::Validation)?;
 
         // Sink encoding
         let valid_encodings = ["json", "raw_bytes"];

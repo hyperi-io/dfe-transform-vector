@@ -217,6 +217,7 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
         let _ = run_lifecycle(
             &vector_config,
             &dir,
+            None,
             &lc,
             &backoff,
             Arc::new(Mutex::new(None)),
@@ -295,6 +296,7 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
         run_lifecycle(
             &vector_config,
             &dir,
+            None,
             &lc,
             &backoff,
             Arc::new(Mutex::new(None)),

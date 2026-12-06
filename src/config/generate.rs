@@ -27,7 +27,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig};
-use scalo::transport::kafka::MESSAGE_MAX_BYTES;
+use scalo::tls::CryptoProfile;
+use scalo::transport::kafka::{MESSAGE_MAX_BYTES, allow_tls12, librdkafka_tls_settings};
 use serde_json::{Map, Number, Value};
 use tracing::warn;
 
@@ -697,6 +698,9 @@ pub fn derived_source_options(source: &SourceConfig) -> Vec<(&'static str, &'sta
             "source.tls.skip_verify",
         ));
     }
+    for (setting, _) in tls_settings(&source.tls) {
+        derived.push((setting, "source.tls.profile"));
+    }
     derived
 }
 
@@ -725,6 +729,9 @@ pub fn derived_sink_options(sink: &SinkConfig) -> Vec<(&'static str, &'static st
             "enable.ssl.certificate.verification",
             "sink.tls.skip_verify",
         ));
+    }
+    for (setting, _) in tls_settings(&sink.tls) {
+        derived.push((setting, "sink.tls.profile"));
     }
     derived
 }
@@ -850,6 +857,53 @@ fn insert_security_options(m: &mut Mapping, sasl: &SaslConfig, tls: &TlsConfig) 
     if verification_off(tls) {
         m.insert(key(CERTIFICATE_VERIFICATION_KEY), val("false"));
     }
+    for (setting, value) in tls_settings(tls) {
+        m.insert(key(setting), val(value));
+    }
+}
+
+/// The librdkafka TLS lists scalo's own Kafka clients set for one side's
+/// profile, or none with TLS off.
+///
+/// Vector runs its own librdkafka, so scalo never sets these on it.
+#[must_use]
+pub fn tls_settings(tls: &TlsConfig) -> Vec<(&'static str, &'static str)> {
+    if !tls.enabled {
+        return Vec::new();
+    }
+    // Config::validate refuses a `tls.profiles` section allow_tls12 can't read.
+    let tls12 = allow_tls12(tls.profile).unwrap_or(false);
+    librdkafka_tls_settings(tls.profile, tls12)
+}
+
+/// The OpenSSL floor Vector runs on: the profile of each Kafka side with TLS
+/// on, with its `allow_tls12`, or `None` when no Kafka side has TLS.
+///
+/// One file sets OpenSSL's default for the whole Vector process. Sides on two
+/// profiles take `standard`'s floor at TLS 1.3 only, and a cnsa2 side keeps
+/// its groups and signature algorithms through its own librdkafka options.
+///
+/// # Errors
+///
+/// The `tls.profiles` cascade section does not parse, or sets `allow_tls12`
+/// on `cnsa2`.
+pub fn kafka_openssl_floor(
+    source: &SourceConfig,
+    sink: &SinkConfig,
+) -> Result<Option<(CryptoProfile, bool)>, String> {
+    let sides = [
+        (!source.transport.is_direct()).then_some(&source.tls),
+        (!sink.transport.is_direct()).then_some(&sink.tls),
+    ];
+    let mut floor = None;
+    for tls in sides.into_iter().flatten().filter(|tls| tls.enabled) {
+        let side = (tls.profile, allow_tls12(tls.profile)?);
+        floor = Some(match floor {
+            Some(seen) if seen != side => (CryptoProfile::Standard, false),
+            _ => side,
+        });
+    }
+    Ok(floor)
 }
 
 /// The scalo Kafka client config equivalent to one generated Kafka side.
@@ -2043,6 +2097,132 @@ mod tests {
             assert_eq!(component["compression"], codec);
             assert!(!options.contains_key("compression.type"), "{codec}");
             assert!(!options.contains_key("compression.codec"), "{codec}");
+        }
+    }
+
+    /// A side with TLS on carries the librdkafka TLS lists scalo's own clients
+    /// set for its profile, each a derived option its `tls.profile` owns, and a
+    /// side with TLS off carries none.
+    #[test]
+    fn each_tls_profile_reaches_the_librdkafka_options_of_both_sides() {
+        for profile in CryptoProfile::ALL {
+            for enabled in [true, false] {
+                let want = if enabled {
+                    librdkafka_tls_settings(profile, allow_tls12(profile).unwrap())
+                } else {
+                    Vec::new()
+                };
+                let tls = TlsConfig {
+                    enabled,
+                    profile,
+                    ..Default::default()
+                };
+                let source = SourceConfig {
+                    tls: tls.clone(),
+                    ..Default::default()
+                };
+                let sink = SinkConfig {
+                    tls,
+                    ..Default::default()
+                };
+                let sources = generate_source_yaml(&source, &BridgeConfig::default());
+                let sinks = generate_sink_yaml(
+                    &sink,
+                    &BridgeConfig::default(),
+                    &["src".into()],
+                    true,
+                    &scalo::dlq::DlqConfig::default(),
+                );
+                for (side, written, derived) in [
+                    (
+                        "source",
+                        &sources["sources"][SOURCE_LABEL]["librdkafka_options"],
+                        derived_source_options(&source),
+                    ),
+                    (
+                        "sink",
+                        &sinks["sinks"][SINK_LABEL]["librdkafka_options"],
+                        derived_sink_options(&sink),
+                    ),
+                ] {
+                    let owner = format!("{side}.tls.profile");
+                    for setting in ["ssl.cipher.suites", "ssl.curves.list", "ssl.sigalgs.list"] {
+                        let case = format!("{side} {profile} tls={enabled} {setting}");
+                        let expected = want.iter().find(|(k, _)| *k == setting).map(|(_, v)| *v);
+                        assert_eq!(
+                            written.get(setting).and_then(Value::as_str),
+                            expected,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            derived.iter().any(|(k, o)| *k == setting && *o == owner),
+                            expected.is_some(),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Vector's OpenSSL floor is the profile of each Kafka side with TLS on,
+    /// and standard at TLS 1.3 where two sides differ.
+    #[test]
+    fn the_openssl_floor_follows_the_kafka_sides_with_tls() {
+        use crate::config::loader::Transport;
+        use CryptoProfile::{Cnsa2, Cnsa2Strict, Standard};
+
+        let tls = |enabled: bool, profile: CryptoProfile| TlsConfig {
+            enabled,
+            profile,
+            ..Default::default()
+        };
+        // (source tls, source transport, sink tls, floor)
+        let cases = [
+            (tls(false, Cnsa2), Transport::Bus, tls(false, Cnsa2), None),
+            (
+                tls(true, Cnsa2),
+                Transport::Bus,
+                tls(false, Standard),
+                Some((Cnsa2, false)),
+            ),
+            (
+                tls(false, Cnsa2),
+                Transport::Bus,
+                tls(true, Cnsa2Strict),
+                Some((Cnsa2Strict, false)),
+            ),
+            (
+                tls(true, Standard),
+                Transport::Bus,
+                tls(true, Standard),
+                Some((Standard, false)),
+            ),
+            (
+                tls(true, Cnsa2),
+                Transport::Bus,
+                tls(true, Cnsa2Strict),
+                Some((Standard, false)),
+            ),
+            (
+                tls(true, Cnsa2Strict),
+                Transport::Direct,
+                tls(true, Cnsa2),
+                Some((Cnsa2, false)),
+            ),
+        ];
+        for (source_tls, transport, sink_tls, floor) in cases {
+            let case = format!("{source_tls:?} on {transport:?}, {sink_tls:?}");
+            let source = SourceConfig {
+                tls: source_tls,
+                transport,
+                ..Default::default()
+            };
+            let sink = SinkConfig {
+                tls: sink_tls,
+                ..Default::default()
+            };
+            assert_eq!(kafka_openssl_floor(&source, &sink), Ok(floor), "{case}");
         }
     }
 
