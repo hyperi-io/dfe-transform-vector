@@ -52,6 +52,13 @@ pub fn pipeline_vrl() -> Option<PathBuf> {
     vrl_repo().map(|dir| dir.join("pipelines/filebeat/filebeat.vrl"))
 }
 
+/// The case file, or `None` without a dfe-transform-vrl checkout that has one.
+pub fn cases_yaml() -> Option<PathBuf> {
+    vrl_repo()
+        .map(|dir| dir.join("tests/fixtures/filebeat/cases.yaml"))
+        .filter(|path| path.is_file())
+}
+
 /// The timezones lookup the ios and meraki branches need.
 pub fn timezones_csv() -> Option<PathBuf> {
     vrl_repo().map(|dir| dir.join("pipelines/filebeat/timezones.csv"))
@@ -89,13 +96,11 @@ pub struct Case {
     pub expect: serde_json::Value,
 }
 
-/// Every case in the file, read once. Callers check [`vrl_repo`] first.
+/// Every case in the file, read once. Callers check [`cases_yaml`] first.
 pub fn cases() -> &'static [Case] {
     static CASES: OnceLock<Vec<Case>> = OnceLock::new();
     CASES.get_or_init(|| {
-        let path = vrl_repo()
-            .expect("dfe-transform-vrl checkout must be present")
-            .join("tests/fixtures/filebeat/cases.yaml");
+        let path = cases_yaml().expect("dfe-transform-vrl checkout with the case file");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let cases: Vec<Case> =

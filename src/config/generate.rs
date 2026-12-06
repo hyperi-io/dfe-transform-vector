@@ -879,31 +879,44 @@ pub fn tls_settings(tls: &TlsConfig) -> Vec<(&'static str, &'static str)> {
 /// The OpenSSL floor Vector runs on: the profile of each Kafka side with TLS
 /// on, with its `allow_tls12`, or `None` when no Kafka side has TLS.
 ///
-/// One file sets OpenSSL's default for the whole Vector process. Sides on two
-/// profiles take `standard`'s floor at TLS 1.3 only, and a cnsa2 side keeps
-/// its groups and signature algorithms through its own librdkafka options.
+/// One file sets OpenSSL's default for the whole Vector process, so both
+/// Kafka sides with TLS on must run on the same floor.
 ///
 /// # Errors
 ///
-/// The `tls.profiles` cascade section does not parse, or sets `allow_tls12`
-/// on `cnsa2`.
+/// The `tls.profiles` cascade section does not parse, sets `allow_tls12` on
+/// `cnsa2`, or the source and sink run on different floors.
 pub fn kafka_openssl_floor(
     source: &SourceConfig,
     sink: &SinkConfig,
 ) -> Result<Option<(CryptoProfile, bool)>, String> {
     let sides = [
-        (!source.transport.is_direct()).then_some(&source.tls),
-        (!sink.transport.is_direct()).then_some(&sink.tls),
+        (
+            "source",
+            (!source.transport.is_direct()).then_some(&source.tls),
+        ),
+        ("sink", (!sink.transport.is_direct()).then_some(&sink.tls)),
     ];
-    let mut floor = None;
-    for tls in sides.into_iter().flatten().filter(|tls| tls.enabled) {
+    let mut floor: Option<(&str, (CryptoProfile, bool))> = None;
+    for (name, tls) in sides {
+        let Some(tls) = tls.filter(|tls| tls.enabled) else {
+            continue;
+        };
         let side = (tls.profile, allow_tls12(tls.profile)?);
-        floor = Some(match floor {
-            Some(seen) if seen != side => (CryptoProfile::Standard, false),
-            _ => side,
-        });
+        match floor {
+            Some((first, seen)) if seen != side => {
+                return Err(format!(
+                    "{first}.tls (profile {}, allow_tls12 {}) and {name}.tls (profile {}, \
+                     allow_tls12 {}) need different OpenSSL floors, and Vector runs one \
+                     for both: give them the same profile",
+                    seen.0, seen.1, side.0, side.1
+                ));
+            }
+            Some(_) => {}
+            None => floor = Some((name, side)),
+        }
     }
-    Ok(floor)
+    Ok(floor.map(|(_, side)| side))
 }
 
 /// The scalo Kafka client config equivalent to one generated Kafka side.
@@ -2165,8 +2178,8 @@ mod tests {
         }
     }
 
-    /// Vector's OpenSSL floor is the profile of each Kafka side with TLS on,
-    /// and standard at TLS 1.3 where two sides differ.
+    /// Vector's OpenSSL floor is the one each Kafka side with TLS on runs on,
+    /// and a source and sink on different floors are refused, naming both.
     #[test]
     fn the_openssl_floor_follows_the_kafka_sides_with_tls() {
         use crate::config::loader::Transport;
@@ -2177,41 +2190,55 @@ mod tests {
             profile,
             ..Default::default()
         };
-        // (source tls, source transport, sink tls, floor)
-        let cases = [
-            (tls(false, Cnsa2), Transport::Bus, tls(false, Cnsa2), None),
+        // (source tls, source transport, sink tls, floor, or what the refusal names)
+        let cases: [(TlsConfig, Transport, TlsConfig, Result<_, [&str; 2]>); 7] = [
+            (
+                tls(false, Cnsa2),
+                Transport::Bus,
+                tls(false, Cnsa2),
+                Ok(None),
+            ),
             (
                 tls(true, Cnsa2),
                 Transport::Bus,
                 tls(false, Standard),
-                Some((Cnsa2, false)),
+                Ok(Some((Cnsa2, false))),
             ),
             (
                 tls(false, Cnsa2),
                 Transport::Bus,
                 tls(true, Cnsa2Strict),
-                Some((Cnsa2Strict, false)),
+                Ok(Some((Cnsa2Strict, false))),
             ),
             (
                 tls(true, Standard),
                 Transport::Bus,
                 tls(true, Standard),
-                Some((Standard, false)),
+                Ok(Some((Standard, false))),
             ),
             (
                 tls(true, Cnsa2),
                 Transport::Bus,
                 tls(true, Cnsa2Strict),
-                Some((Standard, false)),
+                Err([
+                    "source.tls (profile cnsa2,",
+                    "sink.tls (profile cnsa2-strict,",
+                ]),
+            ),
+            (
+                tls(true, Standard),
+                Transport::Bus,
+                tls(true, Cnsa2),
+                Err(["source.tls (profile standard,", "sink.tls (profile cnsa2,"]),
             ),
             (
                 tls(true, Cnsa2Strict),
                 Transport::Direct,
                 tls(true, Cnsa2),
-                Some((Cnsa2, false)),
+                Ok(Some((Cnsa2, false))),
             ),
         ];
-        for (source_tls, transport, sink_tls, floor) in cases {
+        for (source_tls, transport, sink_tls, want) in cases {
             let case = format!("{source_tls:?} on {transport:?}, {sink_tls:?}");
             let source = SourceConfig {
                 tls: source_tls,
@@ -2222,7 +2249,15 @@ mod tests {
                 tls: sink_tls,
                 ..Default::default()
             };
-            assert_eq!(kafka_openssl_floor(&source, &sink), Ok(floor), "{case}");
+            match (kafka_openssl_floor(&source, &sink), want) {
+                (Ok(floor), Ok(want)) => assert_eq!(floor, want, "{case}"),
+                (Err(refused), Err(names)) => {
+                    for name in names {
+                        assert!(refused.contains(name), "{case}: {refused}");
+                    }
+                }
+                (got, want) => panic!("{case}: got {got:?}, want {want:?}"),
+            }
         }
     }
 

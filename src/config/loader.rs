@@ -134,7 +134,7 @@ impl SaslMechanism {
 pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
-    /// `strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`.
+    /// `standard` (default), `cnsa2` or `cnsa2-strict`, as scalo's `tls.profile`.
     pub profile: CryptoProfile,
     /// `native` (default) or `bundle`, as scalo's `tls.trust`.
     pub trust: TrustChoice,

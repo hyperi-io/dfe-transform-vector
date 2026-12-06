@@ -529,7 +529,7 @@ $defs:
         type: boolean
         default: false
       profile:
-        description: "`strong` (default), `commercial` or `cnsa2`, as scalo's `tls.profile`."
+        description: "`standard` (default), `cnsa2` or `cnsa2-strict`, as scalo's `tls.profile`."
         $ref: "#/$defs/CryptoProfile"
         default: standard
       trust:
