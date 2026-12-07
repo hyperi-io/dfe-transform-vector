@@ -279,18 +279,18 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
 /// `default_config` both read this constant, so a deployment's expected
 /// version cannot drift from the shipped binary.
 // renovate: datasource=github-releases depName=vectordotdev/vector
-pub const VECTOR_VERSION: &str = "0.61.0";
+pub const VECTOR_VERSION: &str = "0.62.0";
 
-/// SHA256 of `vector-0.61.0-x86_64-unknown-linux-gnu.tar.gz`, read from
-/// Vector's published `vector-0.61.0-SHA256SUMS` and cross-checked against
+/// SHA256 of `vector-0.62.0-x86_64-unknown-linux-gnu.tar.gz`, read from
+/// Vector's published `vector-0.62.0-SHA256SUMS` and cross-checked against
 /// the digest GitHub records for the identically-named release asset.
 const VECTOR_SHA256_AMD64: &str =
-    "84a27c3ad6b772fdb05bb76ea01a31498bfc8f5e71f32cc78a0d96841f1aa827";
+    "e9d9cb3ee12288544c813453d0548524ab2bcc8f7e81b601f5e9d378fa6ac2f6";
 
-/// SHA256 of `vector-0.61.0-aarch64-unknown-linux-gnu.tar.gz`, sourced and
+/// SHA256 of `vector-0.62.0-aarch64-unknown-linux-gnu.tar.gz`, sourced and
 /// cross-checked the same way as [`VECTOR_SHA256_AMD64`].
 const VECTOR_SHA256_ARM64: &str =
-    "4f6e3093c0963611c8e31478137adca07920e729bdcc734d4ba7ab6f948a7e9f";
+    "99532dce9a1e36a6f604d806c325a52d45f2b738e4c04ccb43bc3db96078c581";
 
 /// The Vector install layer, spliced into the generated Dockerfile.
 ///
