@@ -38,7 +38,7 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 # `health` is REQUIRED for a truthful `/readyz`. `transport-kafka` is for its
 # config only: the image ships no librdkafka, so nothing may build an rdkafka
 # client. The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.70, <3", features = [
+scalo = { version = ">=2.14.71, <3", features = [
     "cli-service",
     "config-reload",
     "config-schema",
@@ -60,11 +60,11 @@ scalo = { version = ">=2.14.70, <3", features = [
 ] }
 
 figment = { version = ">=0.10.19, <0.11", features = ["env"] }
-clap = { version = ">=4.6.7, <5", features = ["derive", "env"] }
+clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 
 # Record payloads across the direct-transport bridge, which moves bytes rather
 # than copying them between the two gRPC legs.
-bytes = ">=1.12.1, <2"
+bytes = ">=1.12.2, <2"
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.154, <2"
@@ -73,7 +73,7 @@ serde_json = ">=1.0.154, <2"
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
 thiserror = ">=2.0.21, <3"
-anyhow = ">=1.0.104, <2"
+anyhow = ">=1.0.105, <2"
 
 tracing = ">=0.1.44, <0.2"
 
@@ -93,7 +93,7 @@ pgo-driver = []
 
 [dev-dependencies]
 tempfile = ">=3.27.0, <4"
-scalo = { version = ">=2.14.70, <3", features = [
+scalo = { version = ">=2.14.71, <3", features = [
     "transport-kafka",
     "transport-kafka-test-support",
 ] }
