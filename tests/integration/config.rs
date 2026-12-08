@@ -649,6 +649,31 @@ fn config_env_override_flat() {
     assert_eq!(config.pipeline.name, "env-override-test");
 }
 
+/// Each side's production plaintext opt-in is off by default and reaches the
+/// config from the double-underscore env form.
+#[test]
+fn the_plaintext_opt_ins_reach_the_config_from_the_env() {
+    let defaults = Config::default();
+    assert!(!defaults.source.allow_insecure_transport);
+    assert!(!defaults.sink.allow_insecure_transport);
+    let config = with_vars(
+        &[
+            (
+                "DFE_TRANSFORM_VECTOR_SOURCE__ALLOW_INSECURE_TRANSPORT",
+                Some("true"),
+            ),
+            (
+                "DFE_TRANSFORM_VECTOR_SINK__ALLOW_INSECURE_TRANSPORT",
+                Some("true"),
+            ),
+        ],
+        || Config::load(None),
+    )
+    .unwrap();
+    assert!(config.source.allow_insecure_transport);
+    assert!(config.sink.allow_insecure_transport);
+}
+
 /// `config` with `DFE_TRANSFORM_VECTOR_KAFKA_SECURITY_PROTOCOL` set to `protocol`,
 /// or unset for `None`, through the flat env layer.
 fn with_security_protocol(config: Config, protocol: Option<&str>) -> Config {
@@ -1427,6 +1452,7 @@ fn config_with_all_fields_populated_validates() {
                 "/etc/tls/tls.crt",
                 "/etc/tls/tls.key",
             )),
+            allow_insecure_transport: true,
             acknowledgements: scalo::transport::AcknowledgementsConfig::new(false),
         },
         sink: SinkConfig {
@@ -1451,6 +1477,7 @@ fn config_with_all_fields_populated_validates() {
                 skip_verify: true,
                 ..Default::default()
             },
+            allow_insecure_transport: true,
             buffer: BufferConfig {
                 buffer_type: "disk".into(),
                 max_events: None,
@@ -1679,8 +1706,16 @@ fn assert_floor_refused(result: dfe_transform_vector::Result<()>, side: &str, re
     );
 }
 
+/// The `allow_insecure_transport` opt-in of one side of `config`.
+fn side_opt_in<'a>(config: &'a mut Config, side: &str) -> &'a mut bool {
+    match side {
+        "source" => &mut config.source.allow_insecure_transport,
+        _ => &mut config.sink.allow_insecure_transport,
+    }
+}
+
 /// PLAIN sends the password itself, so without TLS it crosses the network in
-/// the clear -- in development as much as in production.
+/// the clear -- in development as much as in production, opted in or not.
 #[test]
 fn sasl_plain_without_tls_is_refused_in_every_environment() {
     for side in ["source", "sink"] {
@@ -1689,8 +1724,11 @@ fn sasl_plain_without_tls_is_refused_in_every_environment() {
         sasl.mechanism = "plain".into();
         tls.enabled = false;
 
-        for app_env in [None, Some("development"), Some("production")] {
-            assert_floor_refused(validate_with_app_env(&config, app_env), side, "PLAIN");
+        for allow_insecure_transport in [false, true] {
+            *side_opt_in(&mut config, side) = allow_insecure_transport;
+            for app_env in [None, Some("development"), Some("production")] {
+                assert_floor_refused(validate_with_app_env(&config, app_env), side, "PLAIN");
+            }
         }
 
         // The same credentials over TLS are what PLAIN is for.
@@ -1719,7 +1757,8 @@ fn tls_skip_verify_is_refused_only_in_production() {
 }
 
 /// SCRAM without TLS runs SASL_PLAINTEXT. With neither on, the generator
-/// writes no protocol and librdkafka runs PLAINTEXT.
+/// writes no protocol and librdkafka runs PLAINTEXT. Production refuses both
+/// unless the side's `allow_insecure_transport` opts in.
 #[test]
 fn a_transport_without_tls_is_refused_in_production() {
     for (protocol, sasl_on) in [("SASL_PLAINTEXT", true), ("PLAINTEXT", false)] {
@@ -1738,6 +1777,10 @@ fn a_transport_without_tls_is_refused_in_production() {
                 side,
                 &format!("'{protocol}'"),
             );
+
+            *side_opt_in(&mut config, side) = true;
+            validate_with_app_env(&config, Some("production"))
+                .unwrap_or_else(|e| panic!("{side}: {protocol} with the opt-in must pass: {e}"));
         }
     }
 

@@ -57,6 +57,7 @@ properties:
       transport: bus
       listen: 0.0.0.0:6000
       listen_tls: null
+      allow_insecure_transport: false
       brokers:
       - localhost:9092
       topics:
@@ -114,6 +115,7 @@ properties:
         client_cert_path: null
         client_key_path: null
         skip_verify: false
+      allow_insecure_transport: false
       buffer:
         type: memory
         max_events: null
@@ -232,11 +234,20 @@ $defs:
         description: |-
           TLS for `listen`: scalo's server `tls` section, with its profile,
           certificate, key, client CAs and `client_auth`. Unset, the listener
-          serves plaintext.
+          serves plaintext, which production refuses off loopback unless
+          `allow_insecure_transport` is set.
         anyOf:
         - $ref: "#/$defs/ServerTlsConfig"
         - type: "null"
         default: null
+      allow_insecure_transport:
+        description: |-
+          Let the source run plaintext in production, for in-cluster traffic a
+          mesh already encrypts: `listen` off loopback, or a `plaintext` or
+          `sasl_plaintext` Kafka consumer. Default `false`. SASL PLAIN still
+          needs TLS.
+        type: boolean
+        default: false
       brokers:
         description: Kafka bootstrap servers.
         type: array
@@ -678,6 +689,13 @@ $defs:
           client_cert_path: null
           client_key_path: null
           skip_verify: false
+      allow_insecure_transport:
+        description: |-
+          Let a `plaintext` or `sasl_plaintext` Kafka producer start in
+          production, for in-cluster traffic a mesh already encrypts. Default
+          `false`. SASL PLAIN still needs TLS.
+        type: boolean
+        default: false
       buffer:
         description: Sink buffer configuration.
         $ref: "#/$defs/BufferConfig"

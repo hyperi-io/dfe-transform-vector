@@ -370,6 +370,7 @@ fn leg_ended(
 fn upstream_config(source: &SourceConfig) -> GrpcConfig {
     GrpcConfig {
         listen_tls: source.listen_tls.clone(),
+        allow_insecure_transport: source.allow_insecure_transport,
         ..GrpcConfig::server(&source.listen)
     }
 }
