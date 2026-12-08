@@ -27,6 +27,7 @@ use clap::{Parser, Subcommand};
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
 use scalo::deployment::generate_compose_fragment;
 use scalo::logger::security::{self, SecurityEvent, SecurityOutcome};
+use scalo::tls::{ClientTlsConfig, TlsException};
 use scalo::version_check::VersionCheckConfig;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, error, info, warn};
@@ -174,6 +175,16 @@ impl ServiceApp for App {
         // deployment's explicit enabled: false always wins.
         VersionCheckConfig {
             api_url: "https://releases.hyperi.io/api/v1/check".into(),
+            tls: ClientTlsConfig {
+                exception: Some(
+                    TlsException::new(
+                        "releases",
+                        "the releases endpoint serves a public CA chain on ECDSA P-256",
+                    )
+                    .signatures(["public_pki"]),
+                ),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -634,5 +645,13 @@ mod tests {
         let resolved = resolved_version_check(&config_yaml(""), None);
         assert!(resolved.enabled, "phone-home is on unless opted out");
         assert_eq!(resolved.api_url, "https://releases.hyperi.io/api/v1/check");
+        let exception = resolved
+            .tls
+            .exception
+            .expect("the releases endpoint's public CA chain needs an exception on cnsa2");
+        assert_eq!(
+            exception.names(scalo::tls::ExceptionAxis::Signatures),
+            ["public_pki"]
+        );
     }
 }
