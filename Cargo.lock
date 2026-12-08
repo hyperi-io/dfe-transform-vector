@@ -3090,9 +3090,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.71"
+version = "2.14.73"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d307a4e57fbd24e46467d42d0e7eca3ee81dd781d989516396ef7e800b42a230"
+checksum = "12691383d399ed9b575049fde9588cc6bee2f1da7fcae3432d935f31e793d944"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3132,6 +3132,7 @@ dependencies = [
  "rdkafka",
  "reqwest",
  "rmpv",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
