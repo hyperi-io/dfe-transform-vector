@@ -83,8 +83,8 @@ metrics = ">=0.24.6, <0.25"
 # swap a reload's staged config in whole
 nix = { version = ">=0.32.0, <0.33", features = ["signal", "process", "fs"] }
 
-tikv-jemallocator = { version = ">=0.7.0, <0.8", optional = true }
-prometheus-parse = ">=0.2.5, <0.3"
+tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
+prometheus-parse = ">=0.3.0, <0.4"
 
 [features]
 default = []
