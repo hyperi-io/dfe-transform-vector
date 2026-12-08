@@ -26,6 +26,7 @@
         "transport": "bus",
         "listen": "0.0.0.0:6000",
         "listen_tls": null,
+        "allow_insecure_transport": false,
         "brokers": [
           "localhost:9092"
         ],
@@ -94,6 +95,7 @@
           "client_key_path": null,
           "skip_verify": false
         },
+        "allow_insecure_transport": false,
         "buffer": {
           "type": "memory",
           "max_events": null,
@@ -231,7 +233,7 @@
           "default": "0.0.0.0:6000"
         },
         "listen_tls": {
-          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext, which production refuses off loopback unless\n`allow_insecure_transport` is set.",
           "anyOf": [
             {
               "$ref": "#/$defs/ServerTlsConfig"
@@ -241,6 +243,11 @@
             }
           ],
           "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let the source run plaintext in production, for in-cluster traffic a\nmesh already encrypts: `listen` off loopback, or a `plaintext` or\n`sasl_plaintext` Kafka consumer. Default `false`. SASL PLAIN still\nneeds TLS.",
+          "type": "boolean",
+          "default": false
         },
         "brokers": {
           "description": "Kafka bootstrap servers.",
@@ -709,6 +716,11 @@
             "client_key_path": null,
             "skip_verify": false
           }
+        },
+        "allow_insecure_transport": {
+          "description": "Let a `plaintext` or `sasl_plaintext` Kafka producer start in\nproduction, for in-cluster traffic a mesh already encrypts. Default\n`false`. SASL PLAIN still needs TLS.",
+          "type": "boolean",
+          "default": false
         },
         "buffer": {
           "description": "Sink buffer configuration.",

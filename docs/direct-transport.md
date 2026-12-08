@@ -6,7 +6,7 @@ The direct transport runs [dfe-transform-vector](architecture.md) with no broker
 |---|---|
 | Repo | [hyperi-io/dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), `src/bridge.rs` |
 | Image and chart | `ghcr.io/hyperi-io/dfe-transform-vector`. The chart opens the Push port when `config.source.transport` is `direct` or `grpc` |
-| Config reference | `source.transport`, `source.listen`, `source.listen_tls`, `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology |
+| Config reference | `source.transport`, `source.listen`, `source.listen_tls`, `source.allow_insecure_transport`, `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology |
 | Endpoints | Push listener on `source.listen` (`0.0.0.0:6000`). Loopback legs on `bridge.to_vector` (`127.0.0.1:6100`) and `bridge.from_vector` (`127.0.0.1:6101`) |
 | Metrics | `pipeline_dead_letters_dropped_total{reason}` on `:9090/metrics` |
 
@@ -142,6 +142,8 @@ sink:
     trust: bundle
     ca_paths: /etc/tls/ca.crt
 ```
+
+In production (`APP_ENV=production`) a `source.listen` off loopback with no `source.listen_tls` stops startup unless `source.allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VECTOR_SOURCE__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts.
 
 ## Scaling and failure
 

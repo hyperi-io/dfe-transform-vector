@@ -40,6 +40,8 @@ librdkafka has no key for the TLS version floor, so the supervisor writes the pr
 
 `config-check` rejects a config that sets one of these in `librdkafka_options`, and names the big dial that owns the key. With SASL off nothing derives `sasl.mechanism`, so setting it by hand there is allowed. Any other key can be set per instance, bar two checks. `config-check` rejects `enable.auto.offset.store: true` in any layer of the source consumer's options, the central profile included, because librdkafka would then store offsets at fetch, before the sink acknowledges. The client config built from each endpoint's brokers, SASL, TLS and `librdkafka_options` must pass scalo's Kafka security floor.
 
+In production (`APP_ENV=production`) that floor refuses an endpoint without TLS unless its `source.allow_insecure_transport` or `sink.allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VECTOR_SOURCE__ALLOW_INSECURE_TRANSPORT` or `DFE_TRANSFORM_VECTOR_SINK__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. SASL PLAIN needs TLS in every environment.
+
 ```yaml
 source:
   librdkafka_options:

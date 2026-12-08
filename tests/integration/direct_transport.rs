@@ -409,6 +409,47 @@ async fn a_push_is_not_answered_ok_before_vector_takes_it() {
     );
 }
 
+/// Production refuses a plaintext upstream listener off loopback unless
+/// `source.allow_insecure_transport` opts in.
+#[test]
+fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
+    use crate::integration::config_env::with_vars;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for allow_insecure_transport in [false, true] {
+        let work = TempDir::new().expect("work dir");
+        let mut config = direct_config(&work, "/nonexistent/vector");
+        config.source.listen = "0.0.0.0:0".into();
+        config.source.allow_insecure_transport = allow_insecure_transport;
+        config.sink.transport = Transport::Bus;
+
+        let built = with_vars(
+            &[
+                ("APP_ENV", Some("production")),
+                ("ENVIRONMENT", None),
+                ("ENV", None),
+            ],
+            || runtime.block_on(Bridge::build(&config, BridgeRuntime::default())),
+        );
+        match built {
+            Ok(bridge) => {
+                assert!(
+                    allow_insecure_transport,
+                    "production bound a plaintext listener"
+                );
+                drop(bridge);
+            }
+            Err(e) => {
+                assert!(!allow_insecure_transport, "the opt-in did not bind: {e}");
+                assert!(e.to_string().contains("allow_insecure_transport"), "{e}");
+            }
+        }
+    }
+}
+
 /// Armed from the moment it binds, not from when the pipeline first runs: a
 /// push that lands between the two is held too, where an unarmed listener
 /// would answer it at enqueue with nothing yet reading its queue.

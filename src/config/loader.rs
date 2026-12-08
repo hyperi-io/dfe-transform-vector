@@ -475,8 +475,14 @@ pub struct SourceConfig {
     pub listen: String,
     /// TLS for `listen`: scalo's server `tls` section, with its profile,
     /// certificate, key, client CAs and `client_auth`. Unset, the listener
-    /// serves plaintext.
+    /// serves plaintext, which production refuses off loopback unless
+    /// `allow_insecure_transport` is set.
     pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+    /// Let the source run plaintext in production, for in-cluster traffic a
+    /// mesh already encrypts: `listen` off loopback, or a `plaintext` or
+    /// `sasl_plaintext` Kafka consumer. Default `false`. SASL PLAIN still
+    /// needs TLS.
+    pub allow_insecure_transport: bool,
     /// Kafka bootstrap servers.
     pub brokers: Vec<String>,
     /// Topics to consume from.
@@ -516,6 +522,7 @@ impl Default for SourceConfig {
             transport: Transport::default(),
             listen: "0.0.0.0:6000".to_string(),
             listen_tls: None,
+            allow_insecure_transport: false,
             brokers: vec!["localhost:9092".to_string()],
             topics: vec!["events".to_string()],
             group_id: "dfe-transform-vector".to_string(),
@@ -569,6 +576,10 @@ pub struct SinkConfig {
     pub sasl: SaslConfig,
     /// TLS configuration.
     pub tls: TlsConfig,
+    /// Let a `plaintext` or `sasl_plaintext` Kafka producer start in
+    /// production, for in-cluster traffic a mesh already encrypts. Default
+    /// `false`. SASL PLAIN still needs TLS.
+    pub allow_insecure_transport: bool,
     /// Sink buffer configuration.
     pub buffer: BufferConfig,
     /// Sink batch configuration (Vector-level batching).
@@ -599,6 +610,7 @@ impl Default for SinkConfig {
             compression: "zstd".to_string(),
             sasl: SaslConfig::default(),
             tls: TlsConfig::default(),
+            allow_insecure_transport: false,
             buffer: BufferConfig::default(),
             batch: BatchConfig::default(),
             message_timeout_ms: 0,
@@ -1273,15 +1285,14 @@ impl Config {
             &super::generate::derived_source_options(&self.source),
         )?;
         if !direct_in {
-            Self::validate_kafka_floor(
-                "source",
-                &super::generate::kafka_client_config(
-                    &self.source.brokers,
-                    &self.source.sasl,
-                    &self.source.tls,
-                    &self.source.librdkafka_options,
-                ),
-            )?;
+            let mut client = super::generate::kafka_client_config(
+                &self.source.brokers,
+                &self.source.sasl,
+                &self.source.tls,
+                &self.source.librdkafka_options,
+            );
+            client.allow_insecure_transport = self.source.allow_insecure_transport;
+            Self::validate_kafka_floor("source", &client)?;
         }
 
         // Offsets stored at fetch rather than after the sink acknowledges are
@@ -1361,15 +1372,14 @@ impl Config {
             &super::generate::derived_sink_options(&self.sink),
         )?;
         if !direct_out {
-            Self::validate_kafka_floor(
-                "sink",
-                &super::generate::kafka_client_config(
-                    &self.sink.brokers,
-                    &self.sink.sasl,
-                    &self.sink.tls,
-                    &self.sink.librdkafka_options,
-                ),
-            )?;
+            let mut client = super::generate::kafka_client_config(
+                &self.sink.brokers,
+                &self.sink.sasl,
+                &self.sink.tls,
+                &self.sink.librdkafka_options,
+            );
+            client.allow_insecure_transport = self.sink.allow_insecure_transport;
+            Self::validate_kafka_floor("sink", &client)?;
         }
         super::generate::kafka_openssl_floor(&self.source, &self.sink)
             .map_err(crate::Error::Validation)?;
