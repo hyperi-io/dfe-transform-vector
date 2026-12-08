@@ -130,21 +130,22 @@ pub fn openssl_floor_path(config_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Write the OpenSSL floor Vector's Kafka clients run on, and return its path
-/// for Vector's `OPENSSL_CONF`, or `None` when no Kafka side has TLS on.
+/// for Vector's `OPENSSL_CONF`, or `None` when no Kafka side has TLS on or an
+/// exception adds TLS 1.2.
 ///
 /// Vector runs its own librdkafka, so scalo never writes this floor for it.
 ///
 /// # Errors
 ///
-/// The `tls.profiles` section can't be read, or the file can't be written.
+/// A side's TLS exception is invalid, or the file can't be written.
 pub fn write_openssl_floor(config: &Config, config_dir: &Path) -> Result<Option<PathBuf>> {
     let floor = crate::config::generate::kafka_openssl_floor(&config.source, &config.sink)
         .map_err(crate::Error::Validation)?;
-    let Some((profile, allow_tls12)) = floor else {
+    let Some(profile) = floor else {
         return Ok(None);
     };
     let path = openssl_floor_path(config_dir)?;
-    scalo::transport::kafka::write_openssl_floor(profile, allow_tls12, Some(&path))
+    scalo::transport::kafka::write_openssl_floor(profile, Some(&path))
         .map(Some)
         .map_err(|e| {
             crate::Error::Vector(format!(
@@ -540,6 +541,15 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
+
+        std::fs::remove_file(&floor).unwrap();
+        config.sink.tls.exception = Some(
+            scalo::tls::TlsException::new("broker", "a TLS 1.2 broker")
+                .signatures(["public_pki"])
+                .versions(["tls12"]),
+        );
+        assert_eq!(write_openssl_floor(&config, &config_dir).unwrap(), None);
+        assert!(!floor.exists());
     }
 
     /// Vector runs with the floor file as its `OPENSSL_CONF`, and with no floor

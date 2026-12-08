@@ -134,7 +134,7 @@ impl SaslMechanism {
 pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
-    /// `standard` (default), `cnsa2` or `cnsa2-strict`, as scalo's `tls.profile`.
+    /// `cnsa2` (default) or `cnsa2-strict`, as scalo's `tls.profile`.
     pub profile: CryptoProfile,
     /// `native` (default) or `bundle`, as scalo's `tls.trust`.
     pub trust: TrustChoice,
@@ -147,6 +147,9 @@ pub struct TlsConfig {
     pub client_key_path: Option<PathBuf>,
     /// Skip hostname verification (dev/test only).
     pub skip_verify: bool,
+    /// A named widening of `profile` for a broker the profile alone can't
+    /// reach, as scalo's `tls.exception`.
+    pub exception: Option<scalo::tls::TlsException>,
     /// Removed: `ca_paths`.
     #[serde(default, skip_serializing, deserialize_with = "removed_ca_cert_file")]
     #[schemars(skip)]
@@ -172,6 +175,7 @@ impl TlsConfig {
             ca_paths: self.ca_paths.clone(),
             client_cert_path: self.client_cert_path.clone(),
             client_key_path: self.client_key_path.clone(),
+            exception: self.exception.clone(),
             ..Default::default()
         }
     }
