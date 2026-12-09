@@ -2133,7 +2133,8 @@ mod tests {
     /// side with TLS off carries none.
     #[test]
     fn each_tls_profile_reaches_the_librdkafka_options_of_both_sides() {
-        for profile in CryptoProfile::ALL {
+        // `public-web` is for clients only: the OpenSSL floor test has a Kafka side refuse it.
+        for profile in [CryptoProfile::Cnsa2, CryptoProfile::Cnsa2Strict] {
             for enabled in [true, false] {
                 let want = if enabled {
                     librdkafka_tls_settings(profile, None).unwrap()
@@ -2235,12 +2236,12 @@ mod tests {
 
     /// Vector's OpenSSL floor is the profile the Kafka sides with TLS on share,
     /// none when either side's exception adds TLS 1.2, and a source and sink
-    /// on different profiles, or an exception the profile can't take, are
-    /// refused, naming the side.
+    /// on different profiles, an exception the profile can't take, or the
+    /// client-only `public-web` profile are refused, naming the side.
     #[test]
     fn the_openssl_floor_follows_the_kafka_sides_with_tls() {
         use crate::config::loader::Transport;
-        use CryptoProfile::{Cnsa2, Cnsa2Strict};
+        use CryptoProfile::{Cnsa2, Cnsa2Strict, PublicWeb};
         use scalo::tls::TlsException;
 
         let tls = |enabled: bool, profile: CryptoProfile| TlsConfig {
@@ -2256,7 +2257,7 @@ mod tests {
             || TlsException::new("broker", "a public CA chain").signatures(["public_pki"]);
         let tls12 = || public_pki().versions(["tls12"]);
         // (source tls, source transport, sink tls, floor, or what the refusal names)
-        let cases: [(TlsConfig, Transport, TlsConfig, Result<_, [&str; 2]>); 9] = [
+        let cases: [(TlsConfig, Transport, TlsConfig, Result<_, [&str; 2]>); 11] = [
             (
                 tls(false, Cnsa2),
                 Transport::Bus,
@@ -2313,6 +2314,18 @@ mod tests {
                 Transport::Bus,
                 excepted(Cnsa2Strict, public_pki()),
                 Err(["sink.tls.exception", "sink.tls.exception"]),
+            ),
+            (
+                tls(true, PublicWeb),
+                Transport::Bus,
+                tls(false, Cnsa2),
+                Err(["source.tls", "public-web"]),
+            ),
+            (
+                tls(false, Cnsa2),
+                Transport::Bus,
+                tls(true, PublicWeb),
+                Err(["sink.tls", "public-web"]),
             ),
         ];
         for (source_tls, transport, sink_tls, want) in cases {

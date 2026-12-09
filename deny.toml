@@ -1,11 +1,5 @@
 # Run: cargo deny check
 
-[advisories]
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no patched release exists. It arrives through scalo, cel, file-rotate and prometheus-parse. Drop when the lock no longer resolves chrono." },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, not vulnerable, and no patched release exists. cel 0.16's chrono feature pulls it, and CEL's timestamp() and duration() need it. Drop when cel moves off it." },
-]
-
 [licenses]
 allow = [
     "BUSL-1.1",
@@ -30,9 +24,6 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-skip = [
-    { crate = "itertools@0.12.1", reason = "prometheus-parse 0.2.5 pins ^0.12" },
-]
 
 [sources]
 unknown-registry = "deny"

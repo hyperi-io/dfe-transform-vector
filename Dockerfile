@@ -42,17 +42,17 @@ WORKDIR /home/appuser
 # binary shipped.
 #
 # This fragment is spliced into the generated Dockerfile by
-# `src/deployment.rs::emit_dockerfile()`, which substitutes 0.62.0,
-# e9d9cb3ee12288544c813453d0548524ab2bcc8f7e81b601f5e9d378fa6ac2f6 and 99532dce9a1e36a6f604d806c325a52d45f2b738e4c04ccb43bc3db96078c581.
+# `src/deployment.rs::emit_dockerfile()`, which substitutes 0.63.0,
+# f55cdc13e8e1f6930ba7e812d7791e0aa443a4caf7e5d830eec4051030d4a52c and c7f0139eda43604fa2d0beea811c00c48818615747d1ab55720f1be13101fabf.
 # It lives in its own file rather than inside a Rust string so that hadolint
 # and shellcheck can actually read it -- shell embedded in `format!` is
 # validated by nothing until the image build runs in CI.
-ARG VECTOR_VERSION=0.62.0
+ARG VECTOR_VERSION=0.63.0
 # Pinned from Vector's own published SHA256SUMS for this version, cross-checked
 # against the GitHub release asset of the same name -- not fetched at build
 # time, which would only prove the download matches itself.
-ARG VECTOR_SHA256_AMD64=e9d9cb3ee12288544c813453d0548524ab2bcc8f7e81b601f5e9d378fa6ac2f6
-ARG VECTOR_SHA256_ARM64=99532dce9a1e36a6f604d806c325a52d45f2b738e4c04ccb43bc3db96078c581
+ARG VECTOR_SHA256_AMD64=f55cdc13e8e1f6930ba7e812d7791e0aa443a4caf7e5d830eec4051030d4a52c
+ARG VECTOR_SHA256_ARM64=c7f0139eda43604fa2d0beea811c00c48818615747d1ab55720f1be13101fabf
 ARG TARGETARCH
 # hadolint ignore=DL4006
 RUN set -eu \
@@ -73,10 +73,10 @@ RUN set -eu \
         "${VDIR}/licenses" /usr/share/doc/vector/ \
     && printf '%s\n' \
         'Vector is redistributed here unmodified, under the Mozilla Public' \
-        'License 2.0. Version: 0.62.0' \
+        'License 2.0. Version: 0.63.0' \
         '' \
         'Source code for this version (MPL-2.0 section 3.2(a)):' \
-        '  https://github.com/vectordotdev/vector/releases/tag/v0.62.0' \
+        '  https://github.com/vectordotdev/vector/releases/tag/v0.63.0' \
         '' \
         'Upstream LICENSE, NOTICE and third-party attributions are in this' \
         'directory, taken from the release archive itself.' \
@@ -88,7 +88,7 @@ RUN set -eu \
 RUN mkdir -p /var/lib/vector /var/run/vector/config /etc/dfe-transform-vector/transforms \
     && chown -R appuser:appuser /var/lib/vector /var/run/vector /etc/dfe-transform-vector
 
-LABEL io.hyperi.vector.version="0.62.0"
+LABEL io.hyperi.vector.version="0.63.0"
 
 # Numeric, so Kubernetes runAsNonRoot can verify it without reading /etc/passwd.
 USER 1000
