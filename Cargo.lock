@@ -619,6 +619,7 @@ dependencies = [
  "metrics-util",
  "nix",
  "prometheus-parse",
+ "prost",
  "scalo",
  "schemars",
  "serde",

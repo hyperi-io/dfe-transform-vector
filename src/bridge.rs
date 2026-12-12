@@ -146,7 +146,7 @@ pub const VECTOR_PUSH_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// An event past it fails the whole push with a code that reads as retryable,
 /// so the bridge dead-letters it instead.
-const VECTOR_EVENT_LEVELS: u32 = 98;
+pub const VECTOR_EVENT_LEVELS: u32 = 98;
 
 /// What the service runtime lends the bridge.
 #[derive(Clone, Default)]
@@ -609,7 +609,7 @@ fn refusal(result: SendResult, records: usize) -> EngineError {
 /// A DFE record is JSON, but the bridge may not drop one that is not: anything
 /// that will not parse as a JSON object becomes `{"message": <text>}`, which is
 /// where Vector's own decoders put bytes they cannot read.
-fn as_event(payload: &Bytes) -> serde_json::Value {
+pub fn as_event(payload: &Bytes) -> serde_json::Value {
     match serde_json::from_slice::<serde_json::Value>(payload) {
         Ok(value) if value.is_object() => value,
         _ => serde_json::json!({ "message": String::from_utf8_lossy(payload) }),
@@ -641,7 +641,7 @@ fn events_within_depth<'a>(
 /// recursion left. An object costs three levels to its fields (`Value`,
 /// `ValueMap`, map entry) and an array two (`Value`, `ValueArray`), so the
 /// recursion stops within 49 calls, whatever the input.
-fn decodes_within(value: &serde_json::Value, levels: u32) -> bool {
+pub fn decodes_within(value: &serde_json::Value, levels: u32) -> bool {
     levels >= 1
         && match value {
             serde_json::Value::Object(fields) => {

@@ -1,0 +1,5 @@
+# TYPE vector_reloaded_total counter
+vector_reloaded_total{host="pod-1"} 2
+# TYPE vector_component_errors_total counter
+vector_component_errors_total{error_code="reload",error_type="configuration_failed",host="pod-1",reason="global_options_changed",stage="processing"} 1
+vector_component_errors_total{error_code="config

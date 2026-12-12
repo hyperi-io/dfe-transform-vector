@@ -1,0 +1,13 @@
+# HELP vector_component_received_events_total events in
+# TYPE vector_component_received_events_total counter
+vector_component_received_events_total{component_id="dfe_source",component_type="kafka"} 85
+# HELP vector_component_sent_events_total events out
+# TYPE vector_component_sent_events_total counter
+vector_component_sent_events_total{component_id="dfe_sink",component_kind="sink"} 84
+vector_component_sent_events_total{component_id="dfe_source",component_kind="source"} 85
+# HELP vector_utilization component busy ratio
+# TYPE vector_utilization gauge
+vector_utilization{component_id="dfe_sink"} 0.25
+# HELP vector_buffer_events buffered events
+# TYPE vector_buffer_events gauge
+vector_buffer_events 7

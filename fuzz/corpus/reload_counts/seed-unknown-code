@@ -1,0 +1,2 @@
+vector_component_errors_total{error_code="made_up"} 4
+vector_reloaded_total 1

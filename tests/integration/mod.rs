@@ -18,6 +18,7 @@ mod dead_letter_vrl;
 mod deployment;
 mod direct_transport;
 mod fixtures;
+mod fuzz_seeds;
 mod lifecycle;
 mod metrics;
 mod pgo_workload;
