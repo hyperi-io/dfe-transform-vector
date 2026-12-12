@@ -1,0 +1,48 @@
+# Project:   dfe-transform-vector
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the bridge and scrape parsers, built with a nightly toolchain
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-transform-vector-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dfe-transform-vector = { path = ".." }
+libfuzzer-sys = ">=0.4.13, <0.5"
+# The bodies call these through the crate's own signatures, same ranges as the crate.
+bytes = ">=1.12.2, <2"
+prost = ">=0.14.6, <0.15"
+scalo = { version = ">=2.14.74, <3", features = ["transport-grpc-vector-compat"] }
+
+[[bin]]
+name = "bridge_event"
+path = "fuzz_targets/bridge_event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exposition_merge"
+path = "fuzz_targets/exposition_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reload_counts"
+path = "fuzz_targets/reload_counts.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the crate never pulls the fuzzer in.
+[workspace]

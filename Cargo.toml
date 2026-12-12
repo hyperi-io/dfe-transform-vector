@@ -101,6 +101,8 @@ scalo = { version = ">=2.14.74, <3", features = [
 dotenvy = ">=0.15.7, <0.16"
 # A stand-in Vector source for the bridge tests, on the tonic scalo builds.
 tonic = { version = ">=0.14.9, <0.15", features = ["gzip"] }
+# Encodes and decodes the push request the fuzz bodies and their seed test check.
+prost = ">=0.14.6, <0.15"
 # Reads back what the app counted, on the crate the Prometheus exporter builds.
 metrics-util = { version = ">=0.20.4, <0.21", default-features = false, features = [
     "debugging",
