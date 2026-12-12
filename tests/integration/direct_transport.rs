@@ -325,11 +325,11 @@ async fn stand_in_vector(addr: &str, code: tonic::Code) -> Arc<AtomicUsize> {
 
 /// Vector's `vector` source answers `DataLoss` when a sink it feeds rejected the
 /// events, and `InvalidArgument` or `OutOfRange` for a request it cannot use.
-/// None clears on a resend, so the push is released dropped and answered at
-/// once. Anything else, `Internal` for a transient sink failure included, is
-/// held and sent again.
+/// None clears on a resend, so the push's records go to the DLQ with the code
+/// and the push is answered at once. Anything else, `Internal` for a
+/// transient sink failure included, is held and sent again.
 #[tokio::test]
-async fn a_push_vector_rejects_for_good_is_dropped_and_one_that_can_clear_is_held() {
+async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_is_held() {
     for (code, permanent) in [
         (tonic::Code::DataLoss, true),
         (tonic::Code::InvalidArgument, true),
@@ -344,20 +344,34 @@ async fn a_push_vector_rejects_for_good_is_dropped_and_one_that_can_clear_is_hel
         config.sink.topic = "orders_load".into();
         let pushes = stand_in_vector(&config.bridge.to_vector, code).await;
 
-        let bridge = Bridge::build(&config, BridgeRuntime::default())
-            .await
-            .expect("bridge binds");
+        let dlq_dir = work.path().join("dlq");
+        let dlq_config = scalo::dlq::DlqConfig {
+            mode: scalo::dlq::DlqMode::FileOnly,
+            file: scalo::dlq::FileDlqConfig {
+                path: dlq_dir.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dlq = scalo::dlq::Dlq::spawn(&dlq_config, DLQ_SERVICE, None, CancellationToken::new())
+            .expect("file DLQ");
+        let runtime = BridgeRuntime {
+            dlq: Some(Arc::new(dlq)),
+            ..BridgeRuntime::default()
+        };
+        let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
         let stop = CancellationToken::new();
         let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
         wait_for_port(&config.source.listen).await;
 
-        // A held push is answered at its 2 s budget, a dropped one at once.
+        // A held push is answered at its 2 s budget, a dead-lettered one at once.
         let pusher = pusher_with_timeout(&config.source.listen, 3_000).await;
         let started = tokio::time::Instant::now();
         let result = pusher
             .send("orders_land", Bytes::from_static(br#"{"id":"stand-in"}"#))
             .await;
         let answered_after = started.elapsed();
+        let written = dead_letters_written(&dlq_dir, permanent).await;
         stop.cancel();
         let _ = task.await;
         let pushes = pushes.load(Ordering::SeqCst);
@@ -365,11 +379,21 @@ async fn a_push_vector_rejects_for_good_is_dropped_and_one_that_can_clear_is_hel
         if permanent {
             assert!(
                 result.is_ok() && answered_after < Duration::from_secs(1),
-                "{code:?} is a rejection for good: the push must be released dropped at once, \
+                "{code:?} is a rejection for good: the push must be answered at once, \
                  got {result:?} after {answered_after:?}"
             );
             assert_eq!(pushes, 1, "{code:?} must not be sent to Vector again");
+            assert_eq!(written.len(), 1, "{code:?} must reach the DLQ: {written:?}");
+            let reason = written[0]["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains(&format!("{code:?}")),
+                "{code:?} must name its code in the dead letter: {reason}"
+            );
         } else {
+            assert!(
+                written.is_empty(),
+                "{code:?} can clear, so nothing is dead-lettered: {written:?}"
+            );
             assert!(
                 !result.is_ok(),
                 "{code:?} can clear: the push must be held, not acknowledged: {result:?}"
@@ -379,6 +403,27 @@ async fn a_push_vector_rejects_for_good_is_dropped_and_one_that_can_clear_is_hel
                 "{code:?} can clear: the batch must be sent again, it went {pushes} time(s)"
             );
         }
+    }
+}
+
+const DLQ_SERVICE: &str = "dfe-transform-vector";
+
+/// The dead letters the file DLQ under `dir` holds. With `expect_some` it
+/// waits up to 5 s for the first, as the DLQ flushes on a timer.
+async fn dead_letters_written(dir: &std::path::Path, expect_some: bool) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        if let Ok(listing) = std::fs::read_dir(dir.join(DLQ_SERVICE)) {
+            for file in listing.flatten() {
+                let body = std::fs::read_to_string(file.path()).unwrap_or_default();
+                entries.extend(body.lines().filter_map(|l| serde_json::from_str(l).ok()));
+            }
+        }
+        if !entries.is_empty() || !expect_some || tokio::time::Instant::now() >= deadline {
+            return entries;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

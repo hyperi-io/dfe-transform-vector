@@ -158,7 +158,7 @@ scripts/fetch-vector.sh        # caches the pinned Vector under .tmp/ and prints
 | Out | Kafka `<source>_load` | a scalo Push client to `sink.endpoint` |
 | Needs a broker | yes | no |
 
-One port, 9090 by default, serves the ops surface: `/livez`, `/readyz` and `/metrics`. `/readyz` answers 503 until Vector has survived its first 500 ms, and again when it is down or its sink has held or refused records for `metrics.sink_stall_secs` without delivering any. A bus config with no topics idles instead: Ready, with no Vector running, until the config file names a topic. Vector's exporter defaults to `127.0.0.1:9598`. Keep `metrics.vector_metrics_address` on loopback, because nothing checks it.
+One port, 9090 by default, serves the ops surface: `/livez`, `/readyz` and `/metrics`. `/readyz` answers 503 until Vector has survived its first 500 ms, and again when it is down or its sink has held or refused records for `metrics.sink_stall_secs` without delivering any. A bus config with no topics idles instead: Ready, with no Vector running, until the config file names a topic. Vector's exporter defaults to `127.0.0.1:9598`. Config validation rejects a `metrics.vector_metrics_address` off loopback.
 
 ## Configuration
 

@@ -88,8 +88,8 @@ use scalo::transport::grpc::{GrpcConfig, GrpcToken, GrpcTransport};
 use scalo::transport::hold::{HoldLadder, Rung};
 use scalo::transport::vector_compat::VectorCompatClient;
 use scalo::transport::{
-    AcknowledgementsConfig, DEAD_LETTER_REJECTED, DeliveryStatus, Record, SendResult,
-    SinkConfirmation, TransportError, TransportSender, WorkBatch,
+    AcknowledgementsConfig, Record, SendResult, SinkConfirmation, TransportError, TransportSender,
+    WorkBatch,
 };
 use scalo::worker::engine::{BatchProcessingConfig, BlockPieces, Refusals};
 use scalo::worker::{AdaptiveWorkerPool, BatchEngine, EngineError};
@@ -97,7 +97,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, SinkConfig, SourceConfig};
-use crate::metrics::count_dropped_dead_letters;
 use crate::{Error, Result};
 
 /// The room the return hold leaves inside the intake hold for Vector's
@@ -450,18 +449,13 @@ async fn run_inbound(
                 // sent, so one run's events are held at a time, not the batch's.
                 let records: Vec<Record> = batch.records.clone();
                 let to_vector = Arc::clone(to_vector);
-                // Carries only what Vector rejected for good. The pipeline's
-                // own piece carries whether the batch was delivered.
-                let rejected_piece = pieces.piece();
                 let refusals = pieces.refusals();
                 async move {
-                    let mut rejected = 0_usize;
                     let sizes: Vec<usize> = records.iter().map(|r| r.payload.len()).collect();
                     // A push that can clear retries the whole batch, so a run
                     // Vector already took is sent again: duplicated, never lost.
                     for run in runs_within(&sizes, VECTOR_PUSH_BYTES) {
-                        let events: Vec<serde_json::Value> =
-                            events_within_depth(&records[run], &refusals);
+                        let (sent, events) = events_within_depth(&records[run], &refusals);
                         if events.is_empty() {
                             continue;
                         }
@@ -471,11 +465,16 @@ async fn run_inbound(
                                 warn!(
                                     code = ?status.code(),
                                     message = status.message(),
-                                    records = events.len(),
-                                    "Vector rejected the records for good -- releasing them \
-                                     as dropped"
+                                    records = sent.len(),
+                                    "Vector rejected the records for good -- handing them to \
+                                     the DLQ"
                                 );
-                                rejected += events.len();
+                                let reason = format!(
+                                    "Vector rejected the run for good ({:?}): {}",
+                                    status.code(),
+                                    status.message()
+                                );
+                                dead_letter_rejected(&sent, &reason, &refusals);
                             }
                             Err(status) => {
                                 warn!(
@@ -483,14 +482,10 @@ async fn run_inbound(
                                     records = records.len(),
                                     "Vector would not take the batch -- holding it and retrying"
                                 );
-                                // Delivered is the merge's identity, so a
-                                // failed attempt adds nothing to the block.
-                                rejected_piece.report(DeliveryStatus::Delivered);
                                 return Err(retry_later());
                             }
                         }
                     }
-                    rejected_piece.report(dropped_if_rejected(rejected));
                     Ok(())
                 }
             },
@@ -498,14 +493,12 @@ async fn run_inbound(
         .await
 }
 
-/// What an attempt that ended with `rejected` records refused for good adds to
-/// its block: `Dropped`, counted, when there were any.
-fn dropped_if_rejected(rejected: usize) -> DeliveryStatus {
-    if rejected == 0 {
-        return DeliveryStatus::Delivered;
+/// Hand `records`, a run Vector refused for good, to the DLQ under `reason`.
+/// Vector's answer names no record, so the whole run goes.
+fn dead_letter_rejected(records: &[&Record], reason: &str, refusals: &Refusals) {
+    for record in records {
+        refusals.dead_letter(record, reason);
     }
-    count_dropped_dead_letters(DEAD_LETTER_REJECTED, rejected as u64);
-    DeliveryStatus::Dropped
 }
 
 /// Consecutive runs of `sizes` whose totals stay within `budget`. A size over
@@ -623,20 +616,25 @@ fn as_event(payload: &Bytes) -> serde_json::Value {
     }
 }
 
-/// The events for `records`, with each one nested too deep for Vector to decode
-/// handed to `refusals` for the DLQ rather than sent.
-fn events_within_depth(records: &[Record], refusals: &Refusals) -> Vec<serde_json::Value> {
+/// The records to send and their events, in step. Each record nested too deep
+/// for Vector to decode is handed to `refusals` for the DLQ rather than sent.
+fn events_within_depth<'a>(
+    records: &'a [Record],
+    refusals: &Refusals,
+) -> (Vec<&'a Record>, Vec<serde_json::Value>) {
+    let mut sent = Vec::with_capacity(records.len());
     let mut events = Vec::with_capacity(records.len());
     for record in records {
         let event = as_event(&record.payload);
         if decodes_within(&event, VECTOR_EVENT_LEVELS) {
+            sent.push(record);
             events.push(event);
         } else {
             warn!("event nests too deep for Vector to decode -- handing it to the DLQ");
             refusals.dead_letter(record, "the event nests too deep for Vector to decode");
         }
     }
-    events
+    (sent, events)
 }
 
 /// Whether Vector decodes `value` as a `Value` with `levels` of prost's
@@ -895,23 +893,6 @@ mod tests {
                 ("inbound".to_owned(), "at_least_once".to_owned()),
                 ("outbound".to_owned(), "at_least_once".to_owned()),
             ]
-        );
-    }
-
-    /// Records Vector rejected for good release their block `Dropped` and are
-    /// counted. An attempt with none adds nothing.
-    #[test]
-    fn records_vector_rejected_are_dropped_and_counted() {
-        let recorder = metrics_util::debugging::DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let (none, some) = metrics::with_local_recorder(&recorder, || {
-            (dropped_if_rejected(0), dropped_if_rejected(3))
-        });
-        assert_eq!(none, DeliveryStatus::Delivered);
-        assert_eq!(some, DeliveryStatus::Dropped);
-        assert_eq!(
-            crate::metrics::dropped_since(&snapshotter, DEAD_LETTER_REJECTED),
-            3
         );
     }
 

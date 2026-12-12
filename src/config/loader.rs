@@ -432,18 +432,39 @@ fn validate_bind(field: &str, value: &str) -> Result<()> {
     )))
 }
 
-/// Reject a bridge leg bound anywhere but loopback: either leg takes
-/// unauthenticated pushes, so off loopback it is an intake that skips the
-/// pod's own.
+/// Reject a bind address anywhere but loopback. A bridge leg takes
+/// unauthenticated pushes and Vector's exporter is read by the wrapper alone,
+/// so off loopback either is reachable from outside the pod.
 fn validate_loopback_bind(field: &str, value: &str) -> Result<()> {
     validate_bind(field, value)?;
     match value.parse::<std::net::SocketAddr>() {
         Ok(addr) if addr.ip().is_loopback() => Ok(()),
         _ => Err(crate::Error::Validation(format!(
-            "{field} must be a loopback address (got '{value}'): the bridge leg takes \
-             unauthenticated pushes from inside the pod only"
+            "{field} must be a loopback address (got '{value}'): it is reached from inside the \
+             pod only"
         ))),
     }
+}
+
+/// Reject a topic name Kafka would not accept: 1 to 249 bytes of
+/// `[A-Za-z0-9._-]`, other than `.` and `..`. Vector reads a sink topic as a
+/// template, and the wrapper writes it into a VRL string, so a name outside
+/// that set can route records or break out of the literal.
+fn validate_topic_name(field: &str, value: &str) -> Result<()> {
+    let legal = (1..=249).contains(&value.len())
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if legal {
+        return Ok(());
+    }
+    Err(crate::Error::Validation(format!(
+        "{field} must be 1 to 249 bytes of letters, digits, '.', '_' and '-', \
+         and not '.' or '..' (got '{}')",
+        value.escape_default()
+    )))
 }
 
 /// Whether librdkafka reads `value` as a true boolean: `true` or `t` in any
@@ -1361,10 +1382,14 @@ impl Config {
                     "sink.topic must not be empty".into(),
                 ));
             }
-            if self.dlq.0.enabled && self.sink.dlq_topic.is_empty() {
-                return Err(crate::Error::Validation(
-                    "sink.dlq_topic must not be empty while dlq.enabled is true".into(),
-                ));
+            validate_topic_name("sink.topic", &self.sink.topic)?;
+            if self.dlq.0.enabled {
+                if self.sink.dlq_topic.is_empty() {
+                    return Err(crate::Error::Validation(
+                        "sink.dlq_topic must not be empty while dlq.enabled is true".into(),
+                    ));
+                }
+                validate_topic_name("sink.dlq_topic", &self.sink.dlq_topic)?;
             }
         }
         Self::validate_sasl("sink.sasl", &self.sink.sasl)?;
@@ -1477,6 +1502,13 @@ impl Config {
                 "reload.poll_interval_secs must be at least 1 when reload.enabled is true".into(),
             ));
         }
+
+        // Vector's exporter binds here and the wrapper scrapes it: off loopback
+        // it publishes the exporter and sends the scrape to another host.
+        validate_loopback_bind(
+            "metrics.vector_metrics_address",
+            &self.metrics.vector_metrics_address,
+        )?;
 
         // Zero expires every merged gauge in the tick that sets it.
         if self.metrics.vector_metrics_expiry_ticks == 0 {
