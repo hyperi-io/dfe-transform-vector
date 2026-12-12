@@ -470,6 +470,85 @@ fn config_validation_keeps_the_bridge_legs_on_loopback() {
     }
 }
 
+/// Vector's exporter binds `metrics.vector_metrics_address` and the wrapper
+/// scrapes it, so only a loopback `host:port` is accepted.
+#[test]
+fn config_validation_keeps_vector_exporter_on_loopback() {
+    for (address, accepted) in [
+        ("127.0.0.1:9598", true),
+        ("[::1]:9598", true),
+        ("0.0.0.0:9598", false),
+        ("[::]:9598", false),
+        ("10.0.0.5:9598", false),
+        ("localhost:9598", false),
+        ("vector.example.com:9598", false),
+        ("127.0.0.1", false),
+        ("", false),
+    ] {
+        let mut config = full_config(None);
+        config.metrics.vector_metrics_address = address.into();
+        match (config.validate(), accepted) {
+            (Ok(()), true) | (Err(_), false) => {}
+            (Ok(()), false) => panic!("'{address}' is not loopback, and it passed"),
+            (Err(e), true) => panic!("'{address}' is loopback, and it was refused: {e}"),
+        }
+        if !accepted && !address.is_empty() {
+            let err = config.validate().expect_err("refused above");
+            assert!(
+                err.to_string().contains("metrics.vector_metrics_address"),
+                "'{address}' refused for the wrong reason: {err}"
+            );
+        }
+    }
+}
+
+/// The Kafka sink reads `sink.topic` as a Vector template and the wrapper
+/// writes both topics into a VRL string, so each must be a legal Kafka topic
+/// name: 1 to 249 bytes of letters, digits, `.`, `_` and `-`, other than `.`
+/// and `..`.
+#[test]
+fn config_validation_accepts_only_legal_kafka_topic_names() {
+    let longest = "a".repeat(249);
+    let too_long = "a".repeat(250);
+    for (topic, accepted) in [
+        ("events", true),
+        ("a.b-c_9", true),
+        ("...", true),
+        (longest.as_str(), true),
+        ("", false),
+        (".", false),
+        ("..", false),
+        (too_long.as_str(), false),
+        ("a{{ .x }}", false),
+        ("{{ .tenant }}", false),
+        ("a b", false),
+        ("a/b", false),
+        ("a\"b", false),
+        ("a\nb", false),
+        ("a\u{7}b", false),
+        ("caf\u{e9}", false),
+    ] {
+        for field in ["sink.topic", "sink.dlq_topic"] {
+            let mut config = full_config(None);
+            config.sink.transport = Transport::Bus;
+            config.dlq.0.enabled = true;
+            config.sink.topic = "events".into();
+            config.sink.dlq_topic = "events_dlq".into();
+            if field == "sink.topic" {
+                config.sink.topic = topic.into();
+            } else {
+                config.sink.dlq_topic = topic.into();
+            }
+            let case = format!("{field} = {topic:?}");
+            match (config.validate(), accepted) {
+                (Ok(()), true) | (Err(_), false) => {}
+                (Ok(()), false) => panic!("{case}: not a legal topic name, and it passed"),
+                (Err(e), true) => panic!("{case}: a legal topic name, and it was refused: {e}"),
+            }
+        }
+    }
+}
+
 /// On the direct transport Vector's sink batching sits inside the bridge's
 /// nested hold deadlines, which leave it one second, and each push must fit
 /// what the return listener decodes.
