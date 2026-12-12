@@ -142,6 +142,13 @@ pub fn send_timeout_ms() -> u64 {
 /// stays under that cap at several times its payload once encoded.
 pub const VECTOR_PUSH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Recursion levels Vector's decoder has left at an event's top `Value`:
+/// prost's limit of 100, less the `EventWrapper` and `Log` around it.
+///
+/// An event past it fails the whole push with a code that reads as retryable,
+/// so the bridge dead-letters it instead.
+const VECTOR_EVENT_LEVELS: u32 = 98;
+
 /// What the service runtime lends the bridge.
 #[derive(Clone, Default)]
 pub struct BridgeRuntime {
@@ -441,20 +448,23 @@ async fn run_inbound(
             |batch: &WorkBatch<GrpcToken>, pieces: &BlockPieces<'_>| {
                 // Shares the payload buffers. Each run is parsed only when it is
                 // sent, so one run's events are held at a time, not the batch's.
-                let payloads: Vec<Bytes> =
-                    batch.records.iter().map(|r| r.payload.clone()).collect();
+                let records: Vec<Record> = batch.records.clone();
                 let to_vector = Arc::clone(to_vector);
                 // Carries only what Vector rejected for good. The pipeline's
                 // own piece carries whether the batch was delivered.
                 let rejected_piece = pieces.piece();
+                let refusals = pieces.refusals();
                 async move {
                     let mut rejected = 0_usize;
-                    let sizes: Vec<usize> = payloads.iter().map(Bytes::len).collect();
+                    let sizes: Vec<usize> = records.iter().map(|r| r.payload.len()).collect();
                     // A push that can clear retries the whole batch, so a run
                     // Vector already took is sent again: duplicated, never lost.
                     for run in runs_within(&sizes, VECTOR_PUSH_BYTES) {
                         let events: Vec<serde_json::Value> =
-                            payloads[run].iter().map(as_event).collect();
+                            events_within_depth(&records[run], &refusals);
+                        if events.is_empty() {
+                            continue;
+                        }
                         match to_vector.send_events_status(&events).await {
                             Ok(()) => {}
                             Err(status) if VectorCompatClient::is_permanent_rejection(&status) => {
@@ -470,7 +480,7 @@ async fn run_inbound(
                             Err(status) => {
                                 warn!(
                                     error = %status,
-                                    records = payloads.len(),
+                                    records = records.len(),
                                     "Vector would not take the batch -- holding it and retrying"
                                 );
                                 // Delivered is the merge's identity, so a
@@ -611,6 +621,45 @@ fn as_event(payload: &Bytes) -> serde_json::Value {
         Ok(value) if value.is_object() => value,
         _ => serde_json::json!({ "message": String::from_utf8_lossy(payload) }),
     }
+}
+
+/// The events for `records`, with each one nested too deep for Vector to decode
+/// handed to `refusals` for the DLQ rather than sent.
+fn events_within_depth(records: &[Record], refusals: &Refusals) -> Vec<serde_json::Value> {
+    let mut events = Vec::with_capacity(records.len());
+    for record in records {
+        let event = as_event(&record.payload);
+        if decodes_within(&event, VECTOR_EVENT_LEVELS) {
+            events.push(event);
+        } else {
+            warn!("event nests too deep for Vector to decode -- handing it to the DLQ");
+            refusals.dead_letter(record, "the event nests too deep for Vector to decode");
+        }
+    }
+    events
+}
+
+/// Whether Vector decodes `value` as a `Value` with `levels` of prost's
+/// recursion left. An object costs three levels to its fields (`Value`,
+/// `ValueMap`, map entry) and an array two (`Value`, `ValueArray`), so the
+/// recursion stops within 49 calls, whatever the input.
+fn decodes_within(value: &serde_json::Value, levels: u32) -> bool {
+    levels >= 1
+        && match value {
+            serde_json::Value::Object(fields) => {
+                levels >= 2
+                    && fields
+                        .values()
+                        .all(|field| decodes_within(field, levels.saturating_sub(3)))
+            }
+            serde_json::Value::Array(items) => {
+                levels >= 2
+                    && items
+                        .iter()
+                        .all(|item| decodes_within(item, levels.saturating_sub(2)))
+            }
+            _ => true,
+        }
 }
 
 /// Whether this configuration runs the bridge at all.

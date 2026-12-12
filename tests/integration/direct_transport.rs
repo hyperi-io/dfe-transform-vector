@@ -34,6 +34,7 @@ use dfe_transform_vector::vector::spawn_vector;
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
+use scalo::transport::vector_compat::VectorCompatClient;
 use scalo::transport::vector_compat::proto::vector::vector_server::{
     Vector as VectorService, VectorServer,
 };
@@ -272,8 +273,8 @@ async fn pusher_with_timeout(listen: &str, timeout_ms: u64) -> GrpcTransport {
     GrpcTransport::new(&config).await.expect("push client")
 }
 
-/// A Vector `vector` source that answers every push with one status code, and
-/// counts the pushes it was sent.
+/// A Vector `vector` source that answers every push it can decode with one
+/// status code (`Ok` takes it), and counts those pushes.
 struct StandInVector {
     code: tonic::Code,
     pushes: Arc<AtomicUsize>,
@@ -286,6 +287,9 @@ impl VectorService for StandInVector {
         _request: tonic::Request<PushEventsRequest>,
     ) -> Result<tonic::Response<PushEventsResponse>, tonic::Status> {
         self.pushes.fetch_add(1, Ordering::SeqCst);
+        if self.code == tonic::Code::Ok {
+            return Ok(tonic::Response::new(PushEventsResponse {}));
+        }
         Err(tonic::Status::new(self.code, "stand-in"))
     }
 
@@ -376,6 +380,87 @@ async fn a_push_vector_rejects_for_good_is_dropped_and_one_that_can_clear_is_hel
             );
         }
     }
+}
+
+/// An event `objects` objects deep, the innermost holding `arrays` nested arrays.
+fn nested_event(objects: usize, arrays: usize) -> String {
+    format!(
+        "{}{}1{}{}",
+        r#"{"k":"#.repeat(objects),
+        "[".repeat(arrays),
+        "]".repeat(arrays),
+        "}".repeat(objects)
+    )
+}
+
+/// (objects, arrays, Vector decodes it): an object costs three of prost's
+/// recursion levels and an array two, so each shape has its own edge.
+const DEPTH_EDGES: [(usize, usize, bool); 4] =
+    [(32, 0, true), (33, 0, false), (1, 47, true), (1, 48, false)];
+
+/// Vector decodes a push under prost's recursion limit and answers a deeper
+/// one `Internal`, which reads as retryable. The bridge dead-letters an event
+/// Vector cannot decode rather than hold its batch on that answer, and still
+/// sends one at the edge.
+#[tokio::test]
+async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
+    // The stand-in decodes with the same prost limit, so it measures each edge.
+    let addr = format!("127.0.0.1:{}", free_port());
+    stand_in_vector(&addr, tonic::Code::Ok).await;
+    let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+        .expect("client to the stand-in");
+    for (objects, arrays, decodes) in DEPTH_EDGES {
+        let event: serde_json::Value =
+            serde_json::from_str(&nested_event(objects, arrays)).expect("nested event");
+        let status = client.send_events_status(&[event]).await;
+        assert_eq!(
+            status.is_ok(),
+            decodes,
+            "{objects}x{{}} {arrays}x[]: {status:?}"
+        );
+        if let Err(status) = status {
+            assert!(
+                !VectorCompatClient::is_permanent_rejection(&status),
+                "{objects}x{{}} {arrays}x[] must fail as retryable, or the gate is not needed: \
+                 {status:?}"
+            );
+        }
+    }
+
+    let work = TempDir::new().expect("work dir");
+    let mut config = direct_config(&work, "/nonexistent/vector");
+    // Inbound only: the far end of the push is the stand-in.
+    config.sink.transport = Transport::Bus;
+    config.sink.topic = "orders_load".into();
+    let pushes = stand_in_vector(&config.bridge.to_vector, tonic::Code::Ok).await;
+    let bridge = Bridge::build(&config, BridgeRuntime::default())
+        .await
+        .expect("bridge binds");
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
+    wait_for_port(&config.source.listen).await;
+
+    let pusher = pusher_with_timeout(&config.source.listen, 3_000).await;
+    let mut taken = 0;
+    for (objects, arrays, decodes) in DEPTH_EDGES {
+        let started = tokio::time::Instant::now();
+        let result = pusher
+            .send("orders_land", Bytes::from(nested_event(objects, arrays)))
+            .await;
+        assert!(
+            result.is_ok() && started.elapsed() < Duration::from_secs(1),
+            "{objects}x{{}} {arrays}x[] must be answered at once, got {result:?} after {:?}",
+            started.elapsed()
+        );
+        taken += usize::from(decodes);
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            taken,
+            "{objects}x{{}} {arrays}x[] reaches Vector only if it decodes"
+        );
+    }
+    stop.cancel();
+    let _ = task.await;
 }
 
 /// The inbound listener is built armed: a push is answered only once Vector
