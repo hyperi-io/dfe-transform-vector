@@ -443,7 +443,7 @@ async fn run_inbound(
         .shutdown(shutdown)
         .sink_confirms(VECTOR_CONFIRMS)
         .run_with_pieces(
-            Ok,
+            |batch, _scope| Ok(batch),
             |batch: &WorkBatch<GrpcToken>, pieces: &BlockPieces<'_>| {
                 // Shares the payload buffers. Each run is parsed only when it is
                 // sent, so one run's events are held at a time, not the batch's.
@@ -537,7 +537,7 @@ async fn run_outbound(
         // such a record is counted rather than sent and silently left out.
         .sender(&**downstream)
         .run_with_pieces(
-            |mut batch: WorkBatch<GrpcToken>| {
+            |mut batch: WorkBatch<GrpcToken>, _scope: &scalo::worker::BatchScope<'_>| {
                 // The next stage routes on the record key, and a record that
                 // came back through Vector carries none.
                 for record in &mut batch.records {

@@ -180,7 +180,7 @@ fn the_assembled_exporter_binds_the_configured_address() {
 /// pre-shipped binary while the config claimed otherwise.
 #[test]
 fn a_version_source_the_runtime_cannot_honour_is_refused() {
-    for source in ["latest", "stable", "0.56", "0.56.0"] {
+    for source in ["latest", "stable", "0.56", "0.56.0", "lastest", ""] {
         let mut config = valid_config();
         config.vector.version_source = source.into();
         let err = config

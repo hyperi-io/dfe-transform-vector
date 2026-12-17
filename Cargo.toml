@@ -12,7 +12,7 @@ version = "1.0.13"
 edition = "2024"
 authors = ["HyperI <dev@hyperi.com.au>"]
 description = "Runs a Vector pipeline as a supervised transform stage in a DFE deployment."
-license = "BUSL-1.1"
+license = "LicenseRef-BUSL-1.1-HyperI"
 repository = "https://github.com/hyperi-io/dfe-transform-vector"
 rust-version = "1.100"
 exclude = [".github/", "docs/"]
@@ -38,7 +38,7 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 # `health` is REQUIRED for a truthful `/readyz`. `transport-kafka` is for its
 # config only: the image ships no librdkafka, so nothing may build an rdkafka
 # client. The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.74, <3", features = [
+scalo = { version = ">=2.14.81, <3", features = [
     "cli-service",
     "config-reload",
     "config-schema",
@@ -93,7 +93,7 @@ pgo-driver = []
 
 [dev-dependencies]
 tempfile = ">=3.27.0, <4"
-scalo = { version = ">=2.14.74, <3", features = [
+scalo = { version = ">=2.14.81, <3", features = [
     "transport-kafka",
     "transport-kafka-test-support",
 ] }
