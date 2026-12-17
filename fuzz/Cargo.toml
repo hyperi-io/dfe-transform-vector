@@ -21,7 +21,7 @@ libfuzzer-sys = ">=0.4.13, <0.5"
 # The bodies call these through the crate's own signatures, same ranges as the crate.
 bytes = ">=1.12.2, <2"
 prost = ">=0.14.6, <0.15"
-scalo = { version = ">=2.14.74, <3", features = ["transport-grpc-vector-compat"] }
+scalo = { version = ">=2.14.81, <3", features = ["transport-grpc-vector-compat"] }
 
 [[bin]]
 name = "bridge_event"

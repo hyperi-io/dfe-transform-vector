@@ -802,11 +802,8 @@ pub struct VectorConfig {
     /// runtime can honour.
     ///
     /// This process never acquires a binary: it runs [`binary`](Self::binary)
-    /// and nothing else. The selection rules in [`crate::vector::binary`]
-    /// (`latest`, `stable`, a minor line, an exact version) have no caller on
-    /// the run path, so any other value here would resolve to the pre-shipped
-    /// binary anyway -- silently, and while reporting success. `validate()`
-    /// rejects them rather than substituting.
+    /// and nothing else, so `validate()` rejects any other value rather than
+    /// let the config claim a source it doesn't use.
     ///
     /// To run a different Vector, point [`binary`](Self::binary) at it and set
     /// [`version`](Self::version) to match.
@@ -1457,17 +1454,9 @@ impl Config {
             )));
         }
 
-        // Reject a bad version_source HERE rather than at first use. A typo
-        // that only surfaces when the binary is acquired means the pod starts,
-        // passes config validation, and then fails somewhere less obvious.
-        let version_source = crate::vector::VersionSource::parse(&self.vector.version_source)
-            .map_err(|e| crate::Error::Validation(e.to_string()))?;
-
-        // Refuse a source the runtime cannot act on. Nothing on the run path
-        // resolves a version or downloads a binary -- `spawn_vector` runs
-        // `vector.binary` -- so every other value would quietly get the
-        // pre-shipped binary while the config says otherwise.
-        if version_source != crate::vector::VersionSource::Preshipped {
+        // `spawn_vector` runs `vector.binary` and nothing resolves or downloads
+        // one, so any other source would quietly get the pre-shipped binary.
+        if self.vector.version_source.trim() != "preshipped" {
             return Err(crate::Error::Validation(format!(
                 "vector.version_source must be 'preshipped', got '{}'. This \
                  process runs vector.binary and never acquires one, so any \

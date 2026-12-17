@@ -512,6 +512,24 @@
           "type": "string",
           "default": ""
         },
+        "extends": {
+          "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        },
         "versions": {
           "description": "Versions to add, such as `tls12`.",
           "anyOf": [
@@ -1147,7 +1165,7 @@
           "default": "strict"
         },
         "version_source": {
-          "description": "Where the Vector binary comes from. `preshipped` is the only value the\nruntime can honour.\n\nThis process never acquires a binary: it runs [`binary`](Self::binary)\nand nothing else. The selection rules in [`crate::vector::binary`]\n(`latest`, `stable`, a minor line, an exact version) have no caller on\nthe run path, so any other value here would resolve to the pre-shipped\nbinary anyway -- silently, and while reporting success. `validate()`\nrejects them rather than substituting.\n\nTo run a different Vector, point [`binary`](Self::binary) at it and set\n[`version`](Self::version) to match.",
+          "description": "Where the Vector binary comes from. `preshipped` is the only value the\nruntime can honour.\n\nThis process never acquires a binary: it runs [`binary`](Self::binary)\nand nothing else, so `validate()` rejects any other value rather than\nlet the config claim a source it doesn't use.\n\nTo run a different Vector, point [`binary`](Self::binary) at it and set\n[`version`](Self::version) to match.",
           "type": "string",
           "default": "preshipped"
         }
