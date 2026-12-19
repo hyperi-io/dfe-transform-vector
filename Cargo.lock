@@ -621,7 +621,6 @@ dependencies = [
  "bytes",
  "clap",
  "dotenvy",
- "figment",
  "metrics",
  "metrics-util",
  "nix",

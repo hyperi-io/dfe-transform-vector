@@ -113,11 +113,7 @@ fn config_from_kafka_test_config(
                 .to_lowercase()
                 .replace('-', "_"),
             username: kf.sasl_username.clone().unwrap_or_default(),
-            password: kf
-                .sasl_password
-                .as_ref()
-                .map(|s| s.expose().to_string())
-                .unwrap_or_default(),
+            password: kf.sasl_password.clone().unwrap_or_default(),
             secret_dir: None,
         }
     } else {

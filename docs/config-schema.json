@@ -41,7 +41,7 @@
           "enabled": false,
           "mechanism": "scram_sha_512",
           "username": "",
-          "password": "",
+          "password": "***REDACTED***",
           "secret_dir": null
         },
         "tls": {
@@ -84,7 +84,7 @@
           "enabled": false,
           "mechanism": "scram_sha_512",
           "username": "",
-          "password": "",
+          "password": "***REDACTED***",
           "secret_dir": null
         },
         "tls": {
@@ -290,7 +290,7 @@
             "enabled": false,
             "mechanism": "scram_sha_512",
             "username": "",
-            "password": "",
+            "password": "***REDACTED***",
             "secret_dir": null
           }
         },
@@ -637,7 +637,7 @@
       }
     },
     "SaslConfig": {
-      "description": "SASL authentication for Kafka.\n\nThe credentials reach Vector through its `directory` secret backend, never\nas text in the Vector config: either a mounted directory holding `username`\nand `password` files (`secret_dir`), or `username`/`password` here, which\nthe assembler writes to owner-only files beside the Vector config.\n\n`password` is `String`, not `SensitiveString`, because the config goes\nthrough a figment serialize-merge-deserialize round trip in\n`apply_figment_env()`, and `SensitiveString` serialises as `***REDACTED***`.\n`Debug` redacts it instead.",
+      "description": "SASL authentication for Kafka.\n\nThe credentials reach Vector through its `directory` secret backend, never\nas text in the Vector config: either a mounted directory holding `username`\nand `password` files (`secret_dir`), or `username`/`password` here, which\nthe assembler writes to owner-only files beside the Vector config.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -660,7 +660,7 @@
           "type": "string",
           "x-scalo-secret": true,
           "writeOnly": true,
-          "default": ""
+          "default": "***REDACTED***"
         },
         "secret_dir": {
           "description": "Directory holding the credentials as files named `username` and\n`password`, such as a mounted Kubernetes Secret. Vector reads them\nitself, in place of `username` and `password`.",
@@ -834,7 +834,7 @@
             "enabled": false,
             "mechanism": "scram_sha_512",
             "username": "",
-            "password": "",
+            "password": "***REDACTED***",
             "secret_dir": null
           }
         },

@@ -194,7 +194,7 @@ pub fn materialise(config: &Config, config_dir: &Path) -> Result<()> {
         } else {
             create_private_dir(&private)?;
             write_private(&private.join(names.username), &sasl.username)?;
-            write_private(&private.join(names.password), &sasl.password)?;
+            write_private(&private.join(names.password), sasl.password.expose())?;
             written.extend([names.username, names.password]);
         }
     }
