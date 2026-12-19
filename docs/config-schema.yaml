@@ -69,7 +69,7 @@ properties:
         enabled: false
         mechanism: scram_sha_512
         username: ""
-        password: ""
+        password: "***REDACTED***"
         secret_dir: null
       tls:
         enabled: false
@@ -106,7 +106,7 @@ properties:
         enabled: false
         mechanism: scram_sha_512
         username: ""
-        password: ""
+        password: "***REDACTED***"
         secret_dir: null
       tls:
         enabled: false
@@ -280,7 +280,7 @@ $defs:
           enabled: false
           mechanism: scram_sha_512
           username: ""
-          password: ""
+          password: "***REDACTED***"
           secret_dir: null
       tls:
         description: TLS configuration.
@@ -573,11 +573,6 @@ $defs:
       as text in the Vector config: either a mounted directory holding `username`
       and `password` files (`secret_dir`), or `username`/`password` here, which
       the assembler writes to owner-only files beside the Vector config.
-
-      `password` is `String`, not `SensitiveString`, because the config goes
-      through a figment serialize-merge-deserialize round trip in
-      `apply_figment_env()`, and `SensitiveString` serialises as `***REDACTED***`.
-      `Debug` redacts it instead.
     type: object
     properties:
       enabled:
@@ -603,7 +598,7 @@ $defs:
         type: string
         x-scalo-secret: true
         writeOnly: true
-        default: ""
+        default: "***REDACTED***"
       secret_dir:
         description: |-
           Directory holding the credentials as files named `username` and
@@ -769,7 +764,7 @@ $defs:
           enabled: false
           mechanism: scram_sha_512
           username: ""
-          password: ""
+          password: "***REDACTED***"
           secret_dir: null
       tls:
         description: TLS configuration.
