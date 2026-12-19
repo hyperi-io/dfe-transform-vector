@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dfe_transform_vector::bridge::as_event;
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
 use scalo::transport::vector_compat::VectorCompatClient;
 use scalo::transport::{
@@ -396,15 +397,6 @@ async fn poll(transport: &GrpcTransport) -> Option<Vec<Record>> {
     match tokio::time::timeout(RECV_POLL, transport.recv(RECV_MAX)).await {
         Ok(Ok(batch)) => Some(batch.records),
         Ok(Err(_)) | Err(_) => None,
-    }
-}
-
-/// A payload as the JSON event Vector's protocol carries, matching what the
-/// supervisor does with one that is not a JSON object.
-fn as_event(payload: &[u8]) -> serde_json::Value {
-    match serde_json::from_slice::<serde_json::Value>(payload) {
-        Ok(value) if value.is_object() => value,
-        _ => serde_json::json!({ "message": String::from_utf8_lossy(payload) }),
     }
 }
 

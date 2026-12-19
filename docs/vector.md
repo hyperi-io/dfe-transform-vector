@@ -97,7 +97,7 @@ On bus Vector holds the records, bounded by its `buffer` settings and the contai
 Metric names are bare unless `metrics.namespace` is set, and `dfe-transform-vector metrics-manifest` prints the catalogue. The supervisor's metrics:
 
 - `transform_vector_lifecycle_state{state}`, 1 on the current state, and `pipeline_ready`.
-- `crashes_total`, `restarts_total` and `uptime_seconds`, since the service started.
+- `crashes_total` and `restarts_total`, since the service started.
 - `transform_vector_config_reloads_total{result}`, `config_reloads_total{result}` and `config_validation_errors_total`.
 - `transform_vector_scrape_failures_total` and `transform_vector_sink_errors_total`.
 - The record counters below, derived from Vector's component counters, since Vector and not the supervisor owns the Kafka client.

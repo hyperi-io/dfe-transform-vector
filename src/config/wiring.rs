@@ -29,13 +29,11 @@ use crate::Result;
 /// Vector's named output for events no route matched.
 const UNMATCHED: &str = "_unmatched";
 
-/// A parsed component extracted from YAML.
+/// A transform extracted from a transform file.
 #[derive(Debug, Clone)]
 pub struct Component {
     /// Component label (e.g., "parse", "enrich", "filter").
     pub label: String,
-    /// Component kind: "source", "transform", or "sink".
-    pub kind: String,
     /// Outputs this component takes input from: a label, or `label.port`.
     pub inputs: Vec<String>,
     /// Its named outputs when it has no default one, as a `route` does. Empty
@@ -66,9 +64,10 @@ pub struct WiringResult {
     pub components: Vec<Component>,
 }
 
-/// Extract all components from loaded transform YAMLs.
+/// Extract every transform from loaded transform YAMLs.
 ///
-/// Parses `sources`, `transforms`, and `sinks` top-level keys.
+/// Reads the `transforms` top-level key. The assembler refuses a transform file
+/// that declares any other component section before this runs.
 ///
 /// # Errors
 ///
@@ -77,23 +76,17 @@ pub fn extract_components(transforms: &[LoadedTransform]) -> Result<Vec<Componen
     let mut components = Vec::new();
 
     for lt in transforms {
-        for kind in &["sources", "transforms", "sinks"] {
-            if let Some(Value::Object(entries)) = lt.yaml.get(*kind) {
-                for (label, component_val) in entries {
-                    let label = label.clone();
+        if let Some(Value::Object(entries)) = lt.yaml.get("transforms") {
+            for (label, component_val) in entries {
+                let inputs = extract_inputs(component_val);
+                let outputs = named_outputs(component_val);
 
-                    let inputs = extract_inputs(component_val);
-                    let outputs = named_outputs(component_val);
-
-                    let component_kind = kind.trim_end_matches('s').to_string();
-                    debug!(label = %label, kind = %component_kind, inputs = ?inputs, "extracted component");
-                    components.push(Component {
-                        label,
-                        kind: component_kind,
-                        inputs,
-                        outputs,
-                    });
-                }
+                debug!(label = %label, inputs = ?inputs, "extracted component");
+                components.push(Component {
+                    label: label.clone(),
+                    inputs,
+                    outputs,
+                });
             }
         }
     }
@@ -122,18 +115,9 @@ pub fn auto_wire(mut components: Vec<Component>) -> Result<WiringResult> {
 
     // Auto-wire: components with no inputs get wired to dfe_source
     for c in &mut components {
-        if c.kind == "transform" && c.inputs.is_empty() {
+        if c.inputs.is_empty() {
             debug!(label = %c.label, "auto-wiring transform to dfe_source");
             c.inputs = vec![SOURCE_LABEL.to_string()];
-        }
-    }
-
-    // Normalise "source" references to "dfe_source" for backwards compat
-    for c in &mut components {
-        for input in &mut c.inputs {
-            if input == "source" {
-                *input = SOURCE_LABEL.to_string();
-            }
         }
     }
 
@@ -145,7 +129,6 @@ pub fn auto_wire(mut components: Vec<Component>) -> Result<WiringResult> {
         .collect();
     let terminal: Vec<String> = components
         .iter()
-        .filter(|c| c.kind == "transform")
         .flat_map(Component::output_ids)
         .filter(|id| !consumed.contains(id.as_str()))
         .collect();
@@ -259,7 +242,7 @@ pub fn validate_dag(result: &WiringResult) -> Result<()> {
 
     // Check all transform components are reachable
     for c in &result.components {
-        if c.kind == "transform" && !reachable.contains(c.label.as_str()) {
+        if !reachable.contains(c.label.as_str()) {
             return Err(crate::Error::Validation(format!(
                 "transform '{}' is not reachable from {} (orphaned)",
                 c.label, SOURCE_LABEL
@@ -417,7 +400,6 @@ transforms:
     fn auto_wire_injects_source_input() {
         let components = vec![Component {
             label: "parse".into(),
-            kind: "transform".into(),
             inputs: vec![], // No inputs -- should be auto-wired
             outputs: vec![],
         }];
@@ -427,35 +409,20 @@ transforms:
     }
 
     #[test]
-    fn auto_wire_normalises_source_ref() {
-        let components = vec![Component {
-            label: "parse".into(),
-            kind: "transform".into(),
-            inputs: vec!["source".into()], // "source" -> "dfe_source"
-            outputs: vec![],
-        }];
-        let result = auto_wire(components).unwrap();
-        assert_eq!(result.components[0].inputs, vec!["dfe_source"]);
-    }
-
-    #[test]
     fn auto_wire_chain_discovers_terminal() {
         let components = vec![
             Component {
                 label: "parse".into(),
-                kind: "transform".into(),
                 inputs: vec!["dfe_source".into()],
                 outputs: vec![],
             },
             Component {
                 label: "enrich".into(),
-                kind: "transform".into(),
                 inputs: vec!["parse".into()],
                 outputs: vec![],
             },
             Component {
                 label: "filter".into(),
-                kind: "transform".into(),
                 inputs: vec!["enrich".into()],
                 outputs: vec![],
             },
@@ -470,13 +437,29 @@ transforms:
             sink_inputs: vec!["filter".into()],
             components: vec![Component {
                 label: "parse".into(),
-                kind: "transform".into(),
                 inputs: vec!["nonexistent".into()],
                 outputs: vec![],
             }],
         };
         let err = validate_dag(&result).unwrap_err();
         assert!(err.to_string().contains("undefined input 'nonexistent'"));
+    }
+
+    /// The source is `dfe_source` and nothing else: a bare `source` is an
+    /// input no component defines.
+    #[test]
+    fn a_bare_source_input_is_undefined() {
+        let wiring = auto_wire(vec![Component {
+            label: "parse".into(),
+            inputs: vec!["source".into()],
+            outputs: vec![],
+        }])
+        .unwrap();
+        let err = validate_dag(&wiring).unwrap_err();
+        assert!(
+            err.to_string().contains("undefined input 'source'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -486,13 +469,11 @@ transforms:
             components: vec![
                 Component {
                     label: "connected".into(),
-                    kind: "transform".into(),
                     inputs: vec!["dfe_source".into()],
                     outputs: vec![],
                 },
                 Component {
                     label: "orphan".into(),
-                    kind: "transform".into(),
                     inputs: vec!["orphan_input".into()],
                     outputs: vec![],
                 },
@@ -511,13 +492,11 @@ transforms:
             components: vec![
                 Component {
                     label: "a".into(),
-                    kind: "transform".into(),
                     inputs: vec!["dfe_source".into(), "b".into()],
                     outputs: vec![],
                 },
                 Component {
                     label: "b".into(),
-                    kind: "transform".into(),
                     inputs: vec!["a".into()],
                     outputs: vec![],
                 },
@@ -633,19 +612,16 @@ transforms:
             components: vec![
                 Component {
                     label: "parse".into(),
-                    kind: "transform".into(),
                     inputs: vec!["dfe_source".into()],
                     outputs: vec![],
                 },
                 Component {
                     label: "enrich".into(),
-                    kind: "transform".into(),
                     inputs: vec!["parse".into()],
                     outputs: vec![],
                 },
                 Component {
                     label: "filter".into(),
-                    kind: "transform".into(),
                     inputs: vec!["enrich".into()],
                     outputs: vec![],
                 },

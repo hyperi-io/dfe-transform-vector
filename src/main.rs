@@ -21,7 +21,6 @@ scalo::require_cpu_floor!();
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
@@ -44,7 +43,7 @@ use dfe_transform_vector::deployment;
 use dfe_transform_vector::health;
 use dfe_transform_vector::metrics::scrape::spawn_vector_scrape_task;
 use dfe_transform_vector::metrics::{
-    WrapperMetrics, spawn_circuit_gate_task, spawn_lifecycle_gauge_task, spawn_uptime_tick_task,
+    WrapperMetrics, spawn_circuit_gate_task, spawn_lifecycle_gauge_task,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -80,7 +79,8 @@ struct App {
 ///
 /// Standard commands (`run`, `version`, `config-check`, `generate-artefacts`,
 /// `metrics-manifest`) are flattened from scalo's [`StandardCommand`].
-/// Local extensions cover Vector-specific assembly and the legacy emit-* shortcuts.
+/// Local extensions cover Vector-specific assembly and the image's Dockerfile and
+/// Compose fragment.
 #[derive(Subcommand, Clone, Debug)]
 enum AppCommand {
     /// Standard scalo commands (run, version, config-check, generate-artefacts, metrics-manifest).
@@ -97,17 +97,13 @@ enum AppCommand {
         dir: Option<String>,
     },
 
-    /// Generate Dockerfile to stdout (legacy shortcut, prefer `generate-artefacts`).
+    /// Generate the Dockerfile, with the Vector layer, to stdout.
     #[command(name = "emit-dockerfile")]
     EmitDockerfile,
 
-    /// Generate Docker Compose fragment to stdout (legacy shortcut, prefer `generate-artefacts`).
+    /// Generate the Docker Compose fragment to stdout.
     #[command(name = "emit-compose")]
     EmitCompose,
-
-    /// Print deployment contract as JSON to stdout (legacy shortcut, prefer `generate-artefacts`).
-    #[command(name = "emit-contract")]
-    EmitContract,
 }
 
 impl ServiceApp for App {
@@ -221,16 +217,6 @@ async fn main() {
                 }
                 return;
             }
-            AppCommand::EmitContract => {
-                match deployment::contract().to_json() {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => {
-                        eprintln!("error: failed to serialise the deployment contract: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
             AppCommand::Assemble { dir } => {
                 let config = match Config::load(app.common.config.as_deref()) {
                     Ok(c) => c,
@@ -335,7 +321,6 @@ async fn run_transform_service(
     // here (previous double-init bound the same port twice and split
     // metrics across two registries).
     let metrics = Arc::new(WrapperMetrics::register(&runtime.metrics, COMMIT));
-    let started_at = Instant::now();
 
     // Drive the lifecycle-state gauge from lifecycle transitions
     // (the runtime's server has no pre-scrape hook, so we push).
@@ -370,13 +355,6 @@ async fn run_transform_service(
         std::time::Duration::from_secs(config.metrics.sink_stall_secs),
         sink_stalled,
         vector_pid.clone(),
-    );
-
-    // Keep uptime_seconds fresh between scrapes.
-    spawn_uptime_tick_task(
-        metrics.clone(),
-        started_at,
-        std::time::Duration::from_secs(5),
     );
 
     // Shutdown signal channel
