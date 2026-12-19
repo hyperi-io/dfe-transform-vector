@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use dfe_transform_vector::config::Config;
 use dfe_transform_vector::metrics::WrapperMetrics;
 use dfe_transform_vector::vector::lifecycle::State;
-use dfe_transform_vector::vector::{BackoffConfig, Lifecycle};
+use dfe_transform_vector::vector::{Lifecycle, RESTART_BACKOFF};
 
 use crate::metrics_fixture::metrics_manager;
 
@@ -86,14 +86,13 @@ fn smoke_config_load_from_fixture_does_not_panic() {
 }
 
 #[test]
-fn smoke_backoff_config_defaults_are_sane() {
-    let backoff = BackoffConfig::default();
+fn smoke_restart_backoff_is_sane() {
     assert!(
-        backoff.initial.as_millis() > 0,
+        !RESTART_BACKOFF.base().is_zero(),
         "initial backoff must be positive"
     );
     assert!(
-        backoff.max >= backoff.initial,
+        RESTART_BACKOFF.max() >= RESTART_BACKOFF.base(),
         "max backoff must be >= initial"
     );
 }

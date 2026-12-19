@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use metrics::Counter;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use scalo::backoff::Backoff;
 use scalo::logger::security::{SecurityEvent, SecurityOutcome};
 use scalo::logger::{log_debounced, log_state_change};
 use tokio::process::{Child, Command};
@@ -43,29 +44,13 @@ use super::lifecycle::{Lifecycle, State};
 use crate::Result;
 use crate::config::{Config, VectorConfig};
 
-/// Backoff configuration for crash recovery.
-#[derive(Debug, Clone)]
-pub struct BackoffConfig {
-    /// Initial backoff duration.
-    pub initial: Duration,
-    /// Maximum backoff duration.
-    pub max: Duration,
-    /// Multiplier applied on each consecutive crash.
-    pub multiplier: f64,
-    /// Duration of healthy running that resets the backoff.
-    pub reset_after: Duration,
-}
+/// The wait before Vector is respawned: 1 s, doubling per consecutive crash to
+/// 60 s, each wait spread by 20% either way.
+pub const RESTART_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
 
-impl Default for BackoffConfig {
-    fn default() -> Self {
-        Self {
-            initial: Duration::from_secs(1),
-            max: Duration::from_secs(60),
-            multiplier: 2.0,
-            reset_after: Duration::from_secs(300),
-        }
-    }
-}
+/// How long Vector must run before the crash that ends it counts as the first of
+/// a new run of failures.
+const HEALTHY_RESET: Duration = Duration::from_secs(300);
 
 /// The argv Vector is started with.
 ///
@@ -235,8 +220,8 @@ pub fn reload_vector(child: &Child) -> Result<()> {
 
 /// Run the Vector subprocess lifecycle loop.
 ///
-/// Spawns Vector, monitors for crashes, and restarts with exponential
-/// backoff. Exits when shutdown is requested via the cancellation token.
+/// Spawns Vector, monitors for crashes, and restarts it after `backoff`'s wait for
+/// the crash count. Exits when shutdown is requested via the cancellation token.
 ///
 /// The `vector_pid` holder is updated with the current Vector PID whenever
 /// a new child is spawned, and cleared when the child exits. The reload
@@ -263,13 +248,14 @@ pub async fn run_lifecycle(
     config_dir: &Path,
     openssl_conf: Option<&Path>,
     lifecycle: &Lifecycle,
-    backoff: &BackoffConfig,
+    backoff: Backoff,
     vector_pid: Arc<Mutex<Option<u32>>>,
     crashes_total: Counter,
     restarts_total: Counter,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut current_backoff = backoff.initial;
+    // Consecutive failures: the index into the backoff schedule.
+    let mut failures: u32 = 0;
     let mut crash_count: u64 = 0;
     // True once Vector has been spawned at least once, so the FIRST spawn is
     // the initial launch and each subsequent spawn is a restart.
@@ -296,8 +282,8 @@ pub async fn run_lifecycle(
                 error!(error = %e, "failed to spawn Vector");
                 lifecycle.set(State::Crashed);
                 crashes_total.increment(1);
-                sleep_unless_shutdown(current_backoff, &mut shutdown).await;
-                current_backoff = next_backoff(current_backoff, backoff);
+                failures = failures.saturating_add(1);
+                sleep_unless_shutdown(backoff.delay(failures), &mut shutdown).await;
                 crash_count += 1;
                 continue;
             }
@@ -352,8 +338,8 @@ pub async fn run_lifecycle(
                         lifecycle.set(State::Crashed);
                         crashes_total.increment(1);
                         crash_count += 1;
-                        sleep_unless_shutdown(current_backoff, &mut shutdown).await;
-                        current_backoff = next_backoff(current_backoff, backoff);
+                        failures = failures.saturating_add(1);
+                        sleep_unless_shutdown(backoff.delay(failures), &mut shutdown).await;
                         continue;
                     }
                 }
@@ -417,25 +403,25 @@ pub async fn run_lifecycle(
         log_state_change(&VECTOR_RUNNING, false);
         lifecycle.set(State::Crashed);
 
-        // Reset backoff if Vector ran long enough
-        if uptime >= backoff.reset_after {
-            current_backoff = backoff.initial;
-            debug!("backoff reset after sustained healthy run");
-        }
-
+        failures = failures_after_crash(failures, uptime);
+        let wait = backoff.delay(failures);
         info!(
-            backoff_secs = current_backoff.as_secs_f64(),
+            backoff_secs = wait.as_secs_f64(),
             crash_count, "restarting Vector after backoff"
         );
-        sleep_unless_shutdown(current_backoff, &mut shutdown).await;
-        current_backoff = next_backoff(current_backoff, backoff);
+        sleep_unless_shutdown(wait, &mut shutdown).await;
     }
 }
 
-/// Calculate the next backoff duration.
-fn next_backoff(current: Duration, config: &BackoffConfig) -> Duration {
-    let next = current.mul_f64(config.multiplier);
-    next.min(config.max)
+/// The consecutive failures after a crash that ended a run of `uptime`: one more
+/// than `failures`, or the first of a new run when Vector had been healthy for
+/// [`HEALTHY_RESET`].
+fn failures_after_crash(failures: u32, uptime: Duration) -> u32 {
+    if uptime >= HEALTHY_RESET {
+        1
+    } else {
+        failures.saturating_add(1)
+    }
 }
 
 #[cfg(test)]
@@ -594,30 +580,46 @@ mod tests {
         }
     }
 
+    /// Each wait sits within 20% of 1 s doubled per consecutive crash, and
+    /// never passes 60 s.
     #[test]
-    fn backoff_doubles() {
-        let config = BackoffConfig::default();
-        let next = next_backoff(Duration::from_secs(1), &config);
-        assert_eq!(next, Duration::from_secs(2));
+    fn restart_waits_double_from_a_second_to_a_minute() {
+        for (failures, low_ms, high_ms) in [
+            (1, 800, 1_200),
+            (2, 1_600, 2_400),
+            (3, 3_200, 4_800),
+            (6, 25_600, 38_400),
+            (7, 48_000, 60_000),
+            (8, 48_000, 60_000),
+            (u32::MAX, 48_000, 60_000),
+        ] {
+            for _ in 0..50 {
+                let wait = RESTART_BACKOFF.delay(failures);
+                assert!(
+                    (Duration::from_millis(low_ms)..=Duration::from_millis(high_ms))
+                        .contains(&wait),
+                    "{failures} failures waited {wait:?}"
+                );
+            }
+        }
     }
 
+    /// A run of five minutes or more is healthy, so the crash that ends it
+    /// starts the schedule again, and a shorter one carries on from the last.
     #[test]
-    fn backoff_caps_at_max() {
-        let config = BackoffConfig {
-            max: Duration::from_secs(10),
-            ..Default::default()
-        };
-        let next = next_backoff(Duration::from_secs(8), &config);
-        assert_eq!(next, Duration::from_secs(10));
-    }
-
-    #[test]
-    fn backoff_already_at_max() {
-        let config = BackoffConfig {
-            max: Duration::from_secs(60),
-            ..Default::default()
-        };
-        let next = next_backoff(Duration::from_secs(60), &config);
-        assert_eq!(next, Duration::from_secs(60));
+    fn a_healthy_run_resets_the_failure_count() {
+        for (failures, uptime_secs, want) in [
+            (4, 299, 5),
+            (4, 300, 1),
+            (4, 3_600, 1),
+            (0, 1, 1),
+            (u32::MAX, 1, u32::MAX),
+        ] {
+            assert_eq!(
+                failures_after_crash(failures, Duration::from_secs(uptime_secs)),
+                want,
+                "{failures} failures, then a run of {uptime_secs} s"
+            );
+        }
     }
 }

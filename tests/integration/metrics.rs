@@ -207,7 +207,8 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
     use std::time::Duration;
 
     use dfe_transform_vector::config::VectorConfig;
-    use dfe_transform_vector::vector::{BackoffConfig, run_lifecycle};
+    use dfe_transform_vector::vector::run_lifecycle;
+    use scalo::backoff::Backoff;
 
     let manager = metrics_manager();
     let metrics = WrapperMetrics::register(manager, "counter-test");
@@ -218,12 +219,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
         ..VectorConfig::default()
     };
     // Tight backoff so the crash -> restart loop cycles a few times fast.
-    let backoff = BackoffConfig {
-        initial: Duration::from_millis(15),
-        max: Duration::from_millis(15),
-        multiplier: 1.0,
-        reset_after: Duration::from_secs(300),
-    };
+    let backoff = Backoff::new(Duration::from_millis(15), Duration::from_millis(15));
     let lifecycle = Lifecycle::new();
     let pid = Arc::new(Mutex::new(None));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -238,7 +234,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
             &dir,
             None,
             &lc,
-            &backoff,
+            backoff,
             pid,
             crashes,
             restarts,
