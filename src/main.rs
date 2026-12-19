@@ -57,7 +57,9 @@ const COMMIT: &str = match option_env!("GIT_COMMIT") {
 /// refused block after shutdown, with room for the last send.
 const BRIDGE_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 use dfe_transform_vector::vector::lifecycle::State;
-use dfe_transform_vector::vector::{BackoffConfig, Lifecycle, run_lifecycle, write_openssl_floor};
+use dfe_transform_vector::vector::{
+    Lifecycle, RESTART_BACKOFF, run_lifecycle, write_openssl_floor,
+};
 
 /// dfe-transform-vector: Kafka-to-Kafka transform pipelines powered by Vector.dev.
 #[derive(Parser, Debug)]
@@ -273,7 +275,6 @@ async fn run_transform_service(
         "starting dfe-transform-vector"
     );
 
-    let backoff = BackoffConfig::default();
     debug!(
         vector_binary = %config.vector.binary,
         vector_data_dir = %config.vector.data_dir,
@@ -281,10 +282,6 @@ async fn run_transform_service(
         vector_api_address = %config.vector.api_address,
         vector_log_level = %config.vector.log_level,
         reload_enabled = config.reload.enabled,
-        restart_initial_secs = backoff.initial.as_secs_f64(),
-        restart_max_secs = backoff.max.as_secs_f64(),
-        restart_backoff_multiplier = backoff.multiplier,
-        restart_reset_after_secs = backoff.reset_after.as_secs_f64(),
         "startup config"
     );
 
@@ -500,7 +497,7 @@ async fn run_transform_service(
         &config_dir,
         openssl_conf.as_deref(),
         &lifecycle,
-        &backoff,
+        RESTART_BACKOFF,
         vector_pid.clone(),
         metrics.crashes_total.clone(),
         metrics.restarts_total.clone(),

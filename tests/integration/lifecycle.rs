@@ -176,7 +176,8 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
     use std::time::Duration;
 
     use dfe_transform_vector::config::VectorConfig;
-    use dfe_transform_vector::vector::{BackoffConfig, SPAWN_SETTLE, run_lifecycle};
+    use dfe_transform_vector::vector::{SPAWN_SETTLE, run_lifecycle};
+    use scalo::backoff::Backoff;
 
     let work = tempfile::TempDir::new().expect("work dir");
     let binary = write_instant_exit_binary(work.path());
@@ -185,12 +186,7 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
         binary: binary.to_string_lossy().into_owned(),
         ..VectorConfig::default()
     };
-    let backoff = BackoffConfig {
-        initial: Duration::from_millis(15),
-        max: Duration::from_millis(15),
-        multiplier: 1.0,
-        reset_after: Duration::from_secs(300),
-    };
+    let backoff = Backoff::new(Duration::from_millis(15), Duration::from_millis(15));
 
     let lifecycle = Lifecycle::new();
 
@@ -216,7 +212,7 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
             &dir,
             None,
             &lc,
-            &backoff,
+            backoff,
             Arc::new(Mutex::new(None)),
             metrics.crashes_total.clone(),
             metrics.restarts_total.clone(),
@@ -270,7 +266,8 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
     use std::time::Duration;
 
     use dfe_transform_vector::config::VectorConfig;
-    use dfe_transform_vector::vector::{BackoffConfig, SPAWN_SETTLE, run_lifecycle};
+    use dfe_transform_vector::vector::{SPAWN_SETTLE, run_lifecycle};
+    use scalo::backoff::Backoff;
 
     let work = tempfile::TempDir::new().expect("work dir");
     let vector_config = VectorConfig {
@@ -279,10 +276,7 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
             .into_owned(),
         ..VectorConfig::default()
     };
-    let backoff = BackoffConfig {
-        initial: Duration::from_secs(600),
-        ..BackoffConfig::default()
-    };
+    let backoff = Backoff::new(Duration::from_secs(600), Duration::from_secs(600));
 
     let lifecycle = Lifecycle::new();
     let metrics = WrapperMetrics::register(metrics_manager(), "backoff-shutdown-test");
@@ -295,7 +289,7 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
             &dir,
             None,
             &lc,
-            &backoff,
+            backoff,
             Arc::new(Mutex::new(None)),
             metrics.crashes_total.clone(),
             metrics.restarts_total.clone(),
