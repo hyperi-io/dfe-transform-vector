@@ -138,11 +138,11 @@ impl FileSnapshot {
     }
 }
 
-/// The main config files a reload re-reads: `config_path`, or the
-/// `config.yaml` and `config.yml` [`Config::load`] looks for without one.
+/// The main config files a reload re-reads: `config_path`, or the working
+/// directory's `settings.yaml` that [`Config::load`] reads without one.
 fn main_config_files(config_path: Option<&str>) -> Vec<PathBuf> {
     config_path.map_or_else(
-        || vec![PathBuf::from("config.yaml"), PathBuf::from("config.yml")],
+        || vec![PathBuf::from("settings.yaml")],
         |path| vec![PathBuf::from(path)],
     )
 }

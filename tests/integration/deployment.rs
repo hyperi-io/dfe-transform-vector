@@ -135,7 +135,8 @@ fn every_contract_secret_env_var_reaches_the_config() {
                 config
             });
 
-            let applied = serde_json::to_value(&config).expect("config serialises");
+            let applied =
+                scalo::expose_during(|| serde_json::to_value(&config)).expect("config serialises");
             let reached = pointers.iter().all(|pointer| {
                 applied.pointer(pointer).and_then(serde_json::Value::as_str)
                     == Some(sentinel.as_str())

@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tracing::debug;
 
+use scalo::SensitiveString;
 use scalo::cli::CommonArgs;
 use scalo::kafka_config::{KafkaSource, ServiceRole};
 use scalo::tls::{CryptoProfile, TrustChoice};
@@ -31,12 +31,7 @@ use crate::Result;
 /// as text in the Vector config: either a mounted directory holding `username`
 /// and `password` files (`secret_dir`), or `username`/`password` here, which
 /// the assembler writes to owner-only files beside the Vector config.
-///
-/// `password` is `String`, not `SensitiveString`, because the config goes
-/// through a figment serialize-merge-deserialize round trip in
-/// `apply_figment_env()`, and `SensitiveString` serialises as `***REDACTED***`.
-/// `Debug` redacts it instead.
-#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SaslConfig {
     /// Enable SASL authentication.
@@ -50,11 +45,7 @@ pub struct SaslConfig {
     ///
     /// Taken literally: Vector does not expand `${VAR}` placeholders, so a
     /// value holding one is refused.
-    // Typed `String` for the round-trip above, but schema'd as scalo's
-    // `SensitiveString` so the emitted config-schema carries `x-scalo-secret` and
-    // `writeOnly`, which is what tells the console to mask the field.
-    #[schemars(with = "scalo::SensitiveString")]
-    pub password: String,
+    pub password: SensitiveString,
     /// Directory holding the credentials as files named `username` and
     /// `password`, such as a mounted Kubernetes Secret. Vector reads them
     /// itself, in place of `username` and `password`.
@@ -67,26 +58,9 @@ impl Default for SaslConfig {
             enabled: false,
             mechanism: "scram_sha_512".to_string(),
             username: String::new(),
-            password: String::new(),
+            password: SensitiveString::default(),
             secret_dir: None,
         }
-    }
-}
-
-impl std::fmt::Debug for SaslConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let password = if self.password.is_empty() {
-            ""
-        } else {
-            "***REDACTED***"
-        };
-        f.debug_struct("SaslConfig")
-            .field("enabled", &self.enabled)
-            .field("mechanism", &self.mechanism)
-            .field("username", &self.username)
-            .field("password", &password)
-            .field("secret_dir", &self.secret_dir)
-            .finish()
     }
 }
 
@@ -930,42 +904,6 @@ pub const ENV_PREFIX: &str = "DFE_TRANSFORM_VECTOR";
 
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 
-/// Set up scalo's cascade with the loaded config file as its settings layer.
-///
-/// This app reads its own sections from the file directly, but the sections
-/// scalo's runtime owns (`version_check`, `metrics` and the rest) resolve from
-/// the cascade alone. A reload re-enters here, and the cascade is set once per
-/// process.
-///
-/// It also reads `./.env` into the process environment before the env layers
-/// in [`Config::load`] run, and no parent directory's `.env`.
-fn init_cascade(path: Option<&str>) -> Result<()> {
-    let opts = scalo::config::ConfigOptions {
-        env_prefix: ENV_PREFIX.to_string(),
-        config_paths: path.map(std::path::PathBuf::from).into_iter().collect(),
-        load_dotenv: true,
-        ..Default::default()
-    };
-    match scalo::config::setup(opts) {
-        Ok(()) | Err(scalo::config::ConfigError::AlreadyInitialised) => Ok(()),
-        Err(e) => Err(crate::Error::Config(format!("failed to setup config: {e}"))),
-    }
-}
-
-/// Apply figment env var cascade (DFE_TRANSFORM_VECTOR_SECTION__FIELD with __ nesting).
-fn apply_figment_env(config: &mut Config) -> Result<()> {
-    use figment::Figment;
-    use figment::providers::{Env, Serialized};
-
-    let figment = Figment::from(Serialized::defaults(&*config))
-        .merge(Env::prefixed(&format!("{ENV_PREFIX}_")).split("__"));
-
-    *config = figment
-        .extract()
-        .map_err(|e| crate::Error::Config(e.to_string()))?;
-    Ok(())
-}
-
 impl ApplyFlatEnv for Config {
     /// Apply explicit flat env var overrides (highest priority after CLI args).
     ///
@@ -1019,7 +957,7 @@ impl ApplyFlatEnv for Config {
             self.source.sasl.username = v;
         }
         if let Some(v) = flat_env::flat_env_string_sensitive(prefix, "SOURCE_SASL_PASSWORD") {
-            self.source.sasl.password = v;
+            self.source.sasl.password = v.into();
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "SOURCE_SASL_MECHANISM") {
             self.source.sasl.mechanism = v;
@@ -1054,7 +992,7 @@ impl ApplyFlatEnv for Config {
             self.sink.sasl.username = v;
         }
         if let Some(v) = flat_env::flat_env_string_sensitive(prefix, "SINK_SASL_PASSWORD") {
-            self.sink.sasl.password = v;
+            self.sink.sasl.password = v.into();
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "SINK_SASL_MECHANISM") {
             self.sink.sasl.mechanism = v;
@@ -1128,67 +1066,24 @@ impl Normalize for Config {
 }
 
 impl Config {
-    /// Load configuration with full cascade.
+    /// Load configuration with full cascade, through [`scalo::config::load_typed`].
     ///
     /// Priority (highest to lowest):
     ///   1. CLI args (handled by caller)
     ///   2. Flat env overrides (`DFE_TRANSFORM_VECTOR_SOURCE_BROKERS`, etc.)
-    ///   3. Figment env vars with `__` nesting (`DFE_TRANSFORM_VECTOR_SOURCE__BROKERS`)
-    ///   4. `.env` in the working directory, read by scalo's cascade, never a parent's
-    ///   5. Config YAML file
+    ///   3. Env vars with `__` nesting (`DFE_TRANSFORM_VECTOR_SOURCE__BROKERS`)
+    ///   4. The file `config_path` names, which is the whole config: scalo reads no
+    ///      standard location and no `.env` beside it
+    ///   5. With no `config_path`: `.env` in the working directory, never a parent's,
+    ///      then scalo's `settings.yaml` locations
     ///   6. Hard-coded defaults
     ///
     /// # Errors
     ///
     /// Returns an error when `config_path` is set but missing, a config file cannot be read or parsed, or an environment override does not deserialise.
     pub fn load(config_path: Option<&str>) -> Result<Self> {
-        // Start with defaults
-        let mut config = Config::default();
-        let mut loaded_from = None;
-
-        // Load YAML config file (overrides defaults).
-        //
-        // Explicit `--config <path>` is STRICT: missing file is a hard
-        // error, not a silent fallback. Otherwise a typo in the mount
-        // path produces a downstream "sink.topic must not be empty"
-        // validation error and the user has no clue why.
-        //
-        // Implicit `config.yaml` / `config.yml` search is LENIENT --
-        // those names are optional by design.
-        if let Some(path) = config_path {
-            if !Path::new(path).exists() {
-                return Err(crate::Error::Config(format!(
-                    "config file not found: {path}"
-                )));
-            }
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| crate::Error::Config(format!("failed to read {path}: {e}")))?;
-            config = scalo::yaml::from_str(&content, path, scalo::yaml::Profile::Config)?;
-            debug!(path, "loaded configuration file");
-            loaded_from = Some(path);
-        } else {
-            for path in &["config.yaml", "config.yml"] {
-                if Path::new(path).exists() {
-                    let content = std::fs::read_to_string(path)
-                        .map_err(|e| crate::Error::Config(format!("failed to read {path}: {e}")))?;
-                    config = scalo::yaml::from_str(&content, path, scalo::yaml::Profile::Config)?;
-                    debug!(path, "loaded configuration file");
-                    loaded_from = Some(*path);
-                    break;
-                }
-            }
-        }
-
-        init_cascade(loaded_from)?;
-
-        // Apply figment env vars (DFE_TRANSFORM_VECTOR_SECTION__FIELD)
-        apply_figment_env(&mut config)?;
-
-        // Apply explicit flat env overrides (highest priority)
-        config.apply_flat_env(ENV_PREFIX);
-
-        // Normalise: credentials present -> enable SASL
-        config.normalize();
+        let mut config: Config = scalo::config::load_typed(config_path, ENV_PREFIX)
+            .map_err(|e| crate::Error::Config(e.to_string()))?;
 
         // Derive topic/CG defaults from dfe_source (if set)
         config.resolve_source_defaults()?;
@@ -1655,7 +1550,10 @@ impl Config {
         }
         // Vector expands no `${VAR}`, so a placeholder would reach the broker
         // as the credential and every login would fail.
-        for (field, value) in [("username", &sasl.username), ("password", &sasl.password)] {
+        for (field, value) in [
+            ("username", sasl.username.as_str()),
+            ("password", sasl.password.expose()),
+        ] {
             if value.contains("${") {
                 return Err(crate::Error::Validation(format!(
                     "{prefix}.{field} holds a '${{...}}' placeholder, which nothing expands: \
