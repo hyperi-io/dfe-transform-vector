@@ -105,6 +105,24 @@ prost = ">=0.14.6, <0.15"
 metrics-util = { version = ">=0.20.4, <0.21", default-features = false, features = [
     "debugging",
 ] }
+# Scoped env-var set and restore for the instr bench's digest test.
+temp-env = ">=0.3.6, <0.4"
+
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+# A git rev with no version, so cargo publish drops it. It re-exports gungraun.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["jemalloc"]
+
+# The instr bench's committed digests against its fixtures. Linux only, like the harness.
+[[test]]
+name = "instr_digests"
+path = "tests/instr_digests.rs"
 
 [profile.release]
 lto = "thin"

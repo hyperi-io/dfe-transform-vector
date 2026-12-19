@@ -5,6 +5,7 @@ How dfe-transform-vector is built and configured, and how to move a pipeline ont
 - [Architecture](architecture.md)
 - [Config engine](internals.md)
 - [Vector](vector.md)
+- [Performance counts](performance.md) -- the instruction-count bench and its workloads
 - [Direct transport](direct-transport.md)
 - [Configuration](reference/configuration.md)
 - [librdkafka settings](librdkafka.md)
