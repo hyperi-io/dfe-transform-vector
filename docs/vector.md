@@ -44,8 +44,8 @@ stateDiagram-v2
     Starting --> Running: settled
     Running --> Reloading: change
     Reloading --> Running: done
-    Starting --> Crashed: exit
     Running --> Crashed: exit
+    Starting --> Crashed: exit
     Crashed --> Starting: backoff
     Running --> ShuttingDown: SIGTERM
     ShuttingDown --> [*]

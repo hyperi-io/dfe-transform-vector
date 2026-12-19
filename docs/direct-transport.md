@@ -27,6 +27,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -50,6 +52,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -64,12 +67,7 @@ config:
 flowchart TB
     accTitle: L4 Detail -- Direct transport bridge
     accDescr: The previous stage pushes records to the intake listener, which hands them to Vector over loopback. Vector's output comes back to the return listener, which pushes it to the next stage, or sends a record over the size ceiling to the DLQ.
-
-    subgraph IN["Previous stage"]
-        direction LR
-        prev("<b>Push client</b><br/><span>the stage in front</span>")
-    end
-
+    prev("<b>Push client</b><br/><span>the stage in front</span>")
     subgraph BR["dfe-transform-vector"]
         direction LR
         intake("<b>Intake listener</b><br/><span>source.listen</span>")
@@ -77,38 +75,28 @@ flowchart TB
         ret("<b>Return listener</b><br/><span>bridge.from_vector</span>")
         intake --> vec --> ret
     end
-
-    subgraph OUT["Next stage"]
-        direction LR
-        next("<b>Push listener</b><br/><span>sink.endpoint</span>")
-    end
-
-    subgraph DL["Dead letters"]
-        direction LR
-        dlq[("<b>DLQ</b><br/><span>file spool</span>")]
-    end
-
-    IN -->|Push| BR
-    BR -->|Push| OUT
-    BR -.->|too large| DL
+    next("<b>Push listener</b><br/><span>sink.endpoint</span>")
+    dlq("<b>DLQ</b><br/><span>file spool</span>")
+    prev -->|Push| BR
+    BR -->|Push| next
+    BR -.->|too large| dlq
   class prev,next ext
   class intake,vec,ret part
   class dlq bus
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style IN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style BR fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style OUT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style DL fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style BR fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L4 Detail -- Direct transport bridge.* Up: [L3 Components -- dfe-transform-vector](architecture.md).
