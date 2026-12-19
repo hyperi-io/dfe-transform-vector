@@ -626,7 +626,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
- "figment",
  "metrics",
  "nix",
  "prometheus-parse",

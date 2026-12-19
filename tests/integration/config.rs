@@ -15,6 +15,7 @@ use std::fs;
 
 use dfe_transform_vector::config::assembler;
 use dfe_transform_vector::config::loader::*;
+use scalo::SensitiveString;
 use tempfile::TempDir;
 
 use crate::integration::config_env::{env_write_guard, load_config, with_vars};
@@ -753,6 +754,123 @@ fn the_plaintext_opt_ins_reach_the_config_from_the_env() {
     assert!(config.sink.allow_insecure_transport);
 }
 
+/// A credential written in the file survives the env layers, which read the
+/// config back through its serialised form, and one that reads as a number
+/// keeps its text through the flat and the `__` spellings.
+#[test]
+fn a_credential_keeps_its_text_through_the_env_layers() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    fs::write(
+        &path,
+        "sink:
+  sasl:
+    username: kafka-user
+    password: hunter2
+",
+    )
+    .expect("config file");
+    let load = |vars: &[(&str, Option<&str>)]| -> Config {
+        with_vars(vars, || Config::load(path.to_str())).expect("config loads")
+    };
+
+    let config = load(&[("DFE_TRANSFORM_VECTOR_PIPELINE__NAME", Some("round-trip"))]);
+    assert_eq!(config.pipeline.name, "round-trip");
+    assert_eq!(config.sink.sasl.password.expose(), "hunter2");
+
+    let config = load(&[("DFE_TRANSFORM_VECTOR_SOURCE_SASL_PASSWORD", Some("0123"))]);
+    assert_eq!(config.source.sasl.password.expose(), "0123");
+    assert_eq!(config.sink.sasl.password.expose(), "hunter2");
+
+    let config = load(&[("DFE_TRANSFORM_VECTOR_SOURCE__SASL__PASSWORD", Some("0456"))]);
+    assert_eq!(config.source.sasl.password.expose(), "0456");
+}
+
+/// The flat spelling takes a comma list and beats the file.
+#[test]
+fn a_flat_broker_list_overrides_the_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    fs::write(
+        &path,
+        "source:
+  brokers: [from-file:9092]
+",
+    )
+    .expect("config file");
+
+    let config = with_vars(
+        &[(
+            "DFE_TRANSFORM_VECTOR_SOURCE_BROKERS",
+            Some("kafka-1:9092, kafka-2:9092"),
+        )],
+        || Config::load(path.to_str()),
+    )
+    .expect("config loads");
+
+    assert_eq!(config.source.brokers, ["kafka-1:9092", "kafka-2:9092"]);
+}
+
+/// `config-check --config <file>` run by the binary from `dir`, returning what
+/// it printed.
+fn config_check_named(dir: &std::path::Path, file: &std::path::Path) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
+        .arg("--config")
+        .arg(file)
+        .arg("config-check")
+        .current_dir(dir)
+        .env_remove("DFE_TRANSFORM_VECTOR_PIPELINE_NAME")
+        .env_remove("DFE_TRANSFORM_VECTOR_SINK_TOPIC")
+        .output()
+        .expect("the binary runs");
+    let printed = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "config-check failed:
+{printed}"
+    );
+    printed
+}
+
+/// A file named with `--config` is the whole config: the working directory's
+/// `settings.yaml` and `.env` add nothing to it.
+#[test]
+fn a_named_config_file_is_not_joined_by_the_working_directorys_files() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("settings.yaml"),
+        "sink:
+  topic: from_settings
+",
+    )
+    .expect("settings.yaml");
+    fs::write(
+        dir.path().join(".env"),
+        "DFE_TRANSFORM_VECTOR_PIPELINE_NAME=from_dotenv
+",
+    )
+    .expect(".env");
+    let named = dir.path().join("named.yaml");
+    fs::write(
+        &named,
+        "sink:
+  topic: from_the_named_file
+",
+    )
+    .expect("named file");
+
+    let printed = config_check_named(dir.path(), &named);
+
+    assert!(printed.contains("from_the_named_file"), "{printed}");
+    for ignored in ["from_settings", "from_dotenv"] {
+        assert!(
+            !printed.contains(ignored),
+            "{ignored} reached a config that names its file:
+{printed}"
+        );
+    }
+}
+
 /// `config` with `DFE_TRANSFORM_VECTOR_KAFKA_SECURITY_PROTOCOL` set to `protocol`,
 /// or unset for `None`, through the flat env layer.
 fn with_security_protocol(config: Config, protocol: Option<&str>) -> Config {
@@ -947,7 +1065,7 @@ fn config_check_in(dir: &std::path::Path) -> String {
 fn only_the_dfe_transform_vector_prefix_reaches_the_config() {
     let dir = TempDir::new().expect("tempdir");
     fs::write(
-        dir.path().join("config.yaml"),
+        dir.path().join("settings.yaml"),
         "sink:\n  topic: from_the_file\n",
     )
     .expect("config file");
@@ -995,7 +1113,7 @@ fn a_dotenv_in_a_parent_directory_is_not_loaded() {
     let project = root.path().join("project");
     fs::create_dir(&project).expect("project dir");
     fs::write(
-        project.join("config.yaml"),
+        project.join("settings.yaml"),
         "sink:\n  topic: from_the_file\n",
     )
     .expect("project config");
@@ -1336,7 +1454,7 @@ fn config_validation_refuses_an_env_placeholder_in_a_credential() {
         if field == "username" {
             sasl.username = value;
         } else {
-            sasl.password = value;
+            sasl.password = value.into();
         }
         let err = config.validate().unwrap_err().to_string();
         assert!(
@@ -1350,7 +1468,7 @@ fn config_validation_refuses_an_env_placeholder_in_a_credential() {
 fn config_validation_accepts_a_secret_dir_in_place_of_credentials() {
     let mut config = full_config(None);
     config.source.sasl.username.clear();
-    config.source.sasl.password.clear();
+    config.source.sasl.password = SensitiveString::default();
     config.source.sasl.secret_dir = Some("/var/run/secrets/dfe-kafka".into());
     config
         .validate()
@@ -1372,7 +1490,7 @@ fn config_validation_refuses_a_secret_dir_beside_credentials() {
 fn config_validation_refuses_a_relative_secret_dir() {
     let mut config = full_config(None);
     config.source.sasl.username.clear();
-    config.source.sasl.password.clear();
+    config.source.sasl.password = SensitiveString::default();
     config.source.sasl.secret_dir = Some("secrets/kafka".into());
     let err = config.validate().unwrap_err().to_string();
     assert!(
@@ -1508,7 +1626,7 @@ fn config_with_all_fields_populated_validates() {
                 enabled: true,
                 mechanism: "scram_sha_256".into(),
                 username: String::new(),
-                password: String::new(),
+                password: SensitiveString::default(),
                 secret_dir: Some("/var/run/secrets/dfe-kafka".into()),
             },
             tls: TlsConfig {

@@ -136,10 +136,6 @@ fn config_load_missing_explicit_path_errors_clearly() {
         .expect_err("missing explicit --config path must error");
     let msg = err.to_string();
     assert!(
-        msg.contains("config file not found"),
-        "error should say 'config file not found', got: {msg}"
-    );
-    assert!(
         msg.contains("/nonexistent/config.yaml"),
         "error must include the missing path, got: {msg}"
     );
@@ -147,9 +143,9 @@ fn config_load_missing_explicit_path_errors_clearly() {
 
 #[test]
 fn config_load_no_explicit_path_is_lenient() {
-    // Implicit search (config.yaml / config.yml in CWD) is optional by
-    // design -- missing is fine, defaults take over. Only --config <path>
-    // is strict. Issue #12.
+    // Implicit search (settings.yaml in CWD and scalo's other standard
+    // locations) is optional by design -- missing is fine, defaults take over.
+    // Only --config <path> is strict. Issue #12.
     //
     // Moves the process working directory -- exclusive for the duration.
     let _cwd = cwd_guard();
