@@ -29,18 +29,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use nix::sys::signal::{self, Signal};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use scalo::logger::security;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use super::loader::{Config, TransformConfig};
 use super::staging::{Published, Staged};
 use super::validate::vector_validate;
 use crate::metrics::scrape::{ReloadCounts, fetch_exposition};
 use crate::vector::lifecycle::{Lifecycle, State};
+use crate::vector::process::signal_pid;
 
 /// How long Vector has to report a reload: it rebuilds and health-checks every
 /// changed component before counting it.
@@ -156,18 +156,6 @@ pub enum ReloadTrigger {
     Manual,
     /// Files a reload failed on are due to be tried again.
     Retry,
-}
-
-/// Send SIGHUP to Vector by PID for config reload.
-fn send_sighup(pid: u32) -> crate::Result<()> {
-    let raw = i32::try_from(pid).map_err(|_| {
-        crate::Error::Vector(format!("Vector PID {pid} does not fit a signal target"))
-    })?;
-    signal::kill(Pid::from_raw(raw), Signal::SIGHUP).map_err(|e| {
-        crate::Error::Vector(format!("failed to send SIGHUP to Vector PID {pid}: {e}"))
-    })?;
-    debug!(pid, "sent SIGHUP to Vector for config reload");
-    Ok(())
 }
 
 /// Hand `Running` back at the end of a reload, but only while this loop still
@@ -522,7 +510,7 @@ impl Reloader {
         };
         let exporter = &current.metrics.vector_metrics_address;
         let before = read_reload_counts(exporter).await;
-        if let Err(e) = send_sighup(pid) {
+        if let Err(e) = signal_pid(pid, Signal::SIGHUP) {
             // Published, so a restarted Vector reads it, but this one has not
             // been told: the retry signals it again.
             error!(error = %e, "failed to send SIGHUP to Vector");

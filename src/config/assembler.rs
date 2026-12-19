@@ -795,16 +795,12 @@ mod tests {
     }
 
     /// Vector reads the file the assembler writes, so the wiring the DAG check
-    /// passed is what that file carries: `source` as `dfe_source`, and an empty
-    /// or missing list wired from the source.
+    /// passed is what that file carries: an empty or missing list wired from
+    /// the source.
     #[test]
     fn the_written_transform_carries_the_wired_inputs() {
         for (inputs, want) in [
-            ("inputs: [source]\n    ", vec!["dfe_source"]),
-            (
-                "inputs: [source, dfe_source]\n    ",
-                vec!["dfe_source", "dfe_source"],
-            ),
+            ("inputs: [dfe_source]\n    ", vec!["dfe_source"]),
             ("inputs: []\n    ", vec!["dfe_source"]),
             ("", vec!["dfe_source"]),
             ("inputs: dfe_source\n    ", vec!["dfe_source"]),

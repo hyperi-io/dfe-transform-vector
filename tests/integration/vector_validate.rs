@@ -573,8 +573,7 @@ fn vector_validate_full_chain_sasl_tls_skip_verify() {
 }
 
 /// Vector accepts what the wiring check passes: a route's named outputs as
-/// inputs, the unconsumed ones and `_unmatched` on the sink, and `source`
-/// written back as `dfe_source`.
+/// inputs, and the unconsumed ones and `_unmatched` on the sink.
 #[test]
 #[ignore = "needs a Vector binary -- run: cargo nextest run --run-ignored all -E 'test(vector_validate)'"]
 fn vector_validate_routes_with_named_outputs() {
@@ -585,7 +584,7 @@ fn vector_validate_routes_with_named_outputs() {
     fs::create_dir_all(&transforms).unwrap();
     fs::write(
         transforms.join("01_route.yaml"),
-        "transforms:\n  split:\n    type: route\n    inputs: [source]\n    route:\n      \
+        "transforms:\n  split:\n    type: route\n    inputs: [dfe_source]\n    route:\n      \
          accepted: '.ok == true'\n      audit: '.audit == true'\n  tag:\n    type: remap\n    \
          inputs: [split.accepted]\n    source: '.tagged = true'\n",
     )
