@@ -25,9 +25,7 @@
 
 pub mod scrape;
 
-use std::time::{Duration, Instant};
-
-use metrics::{Counter, Gauge};
+use metrics::Counter;
 use scalo::metrics::MetricsManager;
 use scalo::metrics::groups::AppMetrics;
 use scalo::metrics::service::ServiceMetrics;
@@ -96,7 +94,6 @@ pub struct WrapperMetrics {
     pub scrape_failures_total: Counter,
     /// Vector's own error count on the generated sink.
     pub sink_errors_total: Counter,
-    pub uptime_seconds: Gauge,
     pub app: AppMetrics,
     pub service: ServiceMetrics,
 }
@@ -136,7 +133,6 @@ impl WrapperMetrics {
             "transform_vector_sink_errors_total",
             "Errors Vector reported on the generated sink",
         );
-        let uptime_seconds = manager.gauge("uptime_seconds", "Vector subprocess uptime in seconds");
 
         // Describe the labelled metrics (recorded via macros in
         // set_lifecycle_state / record_config_reload). Names are BARE --
@@ -159,7 +155,6 @@ impl WrapperMetrics {
             config_validation_errors_total,
             scrape_failures_total,
             sink_errors_total,
-            uptime_seconds,
             app,
             service,
         }
@@ -277,28 +272,6 @@ pub fn spawn_circuit_gate_task(
     })
 }
 
-/// Drive the uptime gauge from a periodic tick.
-///
-/// The runtime's `/metrics` endpoint exposes the gauge value at scrape
-/// time. We tick every `interval` to keep the value fresh between
-/// scrapes (Prometheus default scrape is 15-30s, ticking at 5s is fine).
-pub fn spawn_uptime_tick_task(
-    metrics: std::sync::Arc<WrapperMetrics>,
-    started_at: Instant,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            metrics
-                .uptime_seconds
-                .set(started_at.elapsed().as_secs_f64());
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use scalo::metrics::{MetricsConfig, MetricsManager};
@@ -335,7 +308,6 @@ mod tests {
             "transform_vector_scrape_failures_total",
             "transform_vector_sink_errors_total",
             "records_error_total",
-            "uptime_seconds",
             "pipeline_ready",
             super::DEAD_LETTERS_DROPPED,
         ] {

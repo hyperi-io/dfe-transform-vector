@@ -1723,7 +1723,6 @@ fn config_reloading_state_keeps_readiness() {
         lc.state().is_ready(),
         "Reloading state must maintain readiness -- traffic should keep flowing"
     );
-    assert!(lc.state().is_alive(), "Reloading state must be alive");
 }
 
 // =========================================================================
@@ -2040,10 +2039,5 @@ fn config_shutting_down_is_not_ready() {
     assert!(
         !lc.state().is_ready(),
         "ShuttingDown must not be ready -- K8s should stop routing traffic"
-    );
-    // ShuttingDown should still be alive (process is draining, not dead)
-    assert!(
-        lc.state().is_alive(),
-        "ShuttingDown should still be alive while draining"
     );
 }

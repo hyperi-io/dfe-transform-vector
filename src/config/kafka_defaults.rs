@@ -41,23 +41,14 @@ fn central_config_path() -> Option<PathBuf> {
 fn load_central_profiles() -> Option<CentralProfiles> {
     let path = central_config_path()?;
 
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(path = %path.display(), error = %e, "Central librdkafka config not found, using scalo defaults");
-            return None;
-        }
-    };
-
-    let origin = path.display().to_string();
-    let raw: serde_json::Value = match scalo::yaml::from_str(
-        &content,
-        &origin,
-        scalo::yaml::Profile::Config,
-    ) {
+    if !path.exists() {
+        debug!(path = %path.display(), "Central librdkafka config not found, using scalo defaults");
+        return None;
+    }
+    let raw: serde_json::Value = match scalo::yaml::from_path(&path, scalo::yaml::Profile::Config) {
         Ok(v) => v,
         Err(e) => {
-            warn!(path = %path.display(), error = %e, "Failed to parse central librdkafka config, using scalo defaults");
+            warn!(path = %path.display(), error = %e, "Failed to read central librdkafka config, using scalo defaults");
             return None;
         }
     };
@@ -139,18 +130,13 @@ pub fn consumer_profile(profile_name: &str) -> HashMap<String, String> {
     }
 
     // Fallback to scalo constants
-    match profile_name {
-        "production" => profile_to_map(kafka_config::CONSUMER_PRODUCTION),
-        "devtest" => profile_to_map(kafka_config::CONSUMER_DEVTEST),
-        "low_latency" => profile_to_map(kafka_config::CONSUMER_LOW_LATENCY),
-        _ => {
-            warn!(
-                profile = profile_name,
-                "Unknown consumer profile, using production"
-            );
-            profile_to_map(kafka_config::CONSUMER_PRODUCTION)
-        }
+    if profile_name != "production" {
+        warn!(
+            profile = profile_name,
+            "Unknown consumer profile, using production"
+        );
     }
+    profile_to_map(kafka_config::CONSUMER_PRODUCTION)
 }
 
 /// Get producer profile defaults.
@@ -166,43 +152,25 @@ pub fn producer_profile(profile_name: &str) -> HashMap<String, String> {
     }
 
     // Fallback to scalo constants
-    match profile_name {
-        "production" => with_sizing(
-            kafka_config::PRODUCER_PRODUCTION,
-            SelfRegulationProfile::Throughput,
-        ),
-        "exactly_once" => with_sizing(
-            kafka_config::PRODUCER_EXACTLY_ONCE,
-            SelfRegulationProfile::Throughput,
-        ),
-        "low_latency" => with_sizing(
-            kafka_config::PRODUCER_LOW_LATENCY,
-            SelfRegulationProfile::LowLatency,
-        ),
-        "devtest" => profile_to_map(kafka_config::PRODUCER_DEVTEST),
-        _ => {
-            warn!(
-                profile = profile_name,
-                "Unknown producer profile, using production"
-            );
-            with_sizing(
-                kafka_config::PRODUCER_PRODUCTION,
-                SelfRegulationProfile::Throughput,
-            )
-        }
+    if profile_name != "production" {
+        warn!(
+            profile = profile_name,
+            "Unknown producer profile, using production"
+        );
     }
+    with_sizing(kafka_config::PRODUCER_PRODUCTION)
 }
 
 /// The batching and codec keys scalo's own producers take from `sizing`. No
 /// level: `sink.compression` may pick a codec a zstd level is invalid for.
 const SIZING_PRODUCER_KEYS: &[&str] = &["linger.ms", "compression.type"];
 
-/// A scalo producer profile with the batching delay and codec of `sizing`,
-/// which scalo's profiles leave to the sizing surface.
-fn with_sizing(profile: &[(&str, &str)], sizing: SelfRegulationProfile) -> HashMap<String, String> {
+/// A scalo producer profile with the batching delay and codec of scalo's
+/// throughput sizing, which scalo's profiles leave to the sizing surface.
+fn with_sizing(profile: &[(&str, &str)]) -> HashMap<String, String> {
     let mut map = profile_to_map(profile);
     let resolved = KafkaSizingConfig {
-        profile: sizing,
+        profile: SelfRegulationProfile::Throughput,
         ..KafkaSizingConfig::default()
     }
     .resolved_producer_map();
@@ -295,26 +263,20 @@ mod tests {
         assert_eq!(profile.len(), kafka_config::CONSUMER_PRODUCTION.len());
     }
 
-    /// Each fallback producer profile batches and compresses as the scalo
-    /// producer of the same sizing profile does.
+    /// The fallback producer profile batches and compresses as the scalo
+    /// producer of the throughput sizing profile does, whatever name asks.
     #[test]
-    fn fallback_producer_profiles_take_scalo_sizing() {
-        for (name, linger, len) in [
-            ("production", "20", kafka_config::PRODUCER_PRODUCTION.len()),
-            (
-                "exactly_once",
-                "20",
-                kafka_config::PRODUCER_EXACTLY_ONCE.len(),
-            ),
-            ("low_latency", "0", kafka_config::PRODUCER_LOW_LATENCY.len()),
-            ("unknown", "20", kafka_config::PRODUCER_PRODUCTION.len()),
-        ] {
+    fn fallback_producer_profile_takes_scalo_sizing() {
+        for name in ["production", "unknown"] {
             let profile = producer_profile(name);
-            assert_eq!(profile["linger.ms"], linger, "{name}");
+            assert_eq!(profile["linger.ms"], "20", "{name}");
             assert_eq!(profile["compression.type"], "zstd", "{name}");
-            assert_eq!(profile.len(), len + SIZING_PRODUCER_KEYS.len(), "{name}");
+            assert_eq!(
+                profile.len(),
+                kafka_config::PRODUCER_PRODUCTION.len() + SIZING_PRODUCER_KEYS.len(),
+                "{name}"
+            );
         }
-        assert!(!producer_profile("devtest").contains_key("linger.ms"));
     }
 
     #[test]

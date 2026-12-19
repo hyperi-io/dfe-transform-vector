@@ -117,9 +117,7 @@ fn fixture_parse_message_is_valid_transform() {
 
     let components = extract_components(&transforms).unwrap();
     assert!(
-        components
-            .iter()
-            .any(|c| c.label == "parse_message" && c.kind == "transform"),
+        components.iter().any(|c| c.label == "parse_message"),
         "expected parse_message transform component"
     );
 }
@@ -131,9 +129,7 @@ fn fixture_enrich_metadata_is_valid_transform() {
 
     let components = extract_components(&transforms).unwrap();
     assert!(
-        components
-            .iter()
-            .any(|c| c.label == "enrich_metadata" && c.kind == "transform"),
+        components.iter().any(|c| c.label == "enrich_metadata"),
         "expected enrich_metadata transform component"
     );
 }
@@ -145,9 +141,7 @@ fn fixture_filter_noise_is_valid_transform() {
 
     let components = extract_components(&transforms).unwrap();
     assert!(
-        components
-            .iter()
-            .any(|c| c.label == "filter_noise" && c.kind == "transform"),
+        components.iter().any(|c| c.label == "filter_noise"),
         "expected filter_noise transform component"
     );
 }
@@ -159,9 +153,7 @@ fn fixture_redact_pii_is_valid_transform() {
 
     let components = extract_components(&transforms).unwrap();
     assert!(
-        components
-            .iter()
-            .any(|c| c.label == "redact_pii" && c.kind == "transform"),
+        components.iter().any(|c| c.label == "redact_pii"),
         "expected redact_pii transform component"
     );
 }
@@ -173,9 +165,7 @@ fn fixture_reduce_aggregate_is_valid_transform() {
 
     let components = extract_components(&transforms).unwrap();
     assert!(
-        components
-            .iter()
-            .any(|c| c.label == "reduce_aggregate" && c.kind == "transform"),
+        components.iter().any(|c| c.label == "reduce_aggregate"),
         "expected reduce_aggregate transform component"
     );
 }

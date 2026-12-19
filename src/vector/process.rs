@@ -204,6 +204,23 @@ pub fn spawn_vector(
     Ok(child)
 }
 
+/// Send a signal to the Vector process with this PID.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Vector`] when the PID does not fit a signal target or the signal cannot be delivered.
+pub fn signal_pid(pid: u32, sig: Signal) -> Result<()> {
+    let raw = i32::try_from(pid).map_err(|_| {
+        crate::Error::Vector(format!("Vector PID {pid} does not fit a signal target"))
+    })?;
+    signal::kill(Pid::from_raw(raw), sig).map_err(|e| {
+        crate::Error::Vector(format!("failed to send {sig} to Vector PID {pid}: {e}"))
+    })?;
+
+    debug!(pid, signal = %sig, "sent signal to Vector");
+    Ok(())
+}
+
 /// Send a signal to the Vector child process.
 ///
 /// # Errors
@@ -213,24 +230,7 @@ pub fn send_signal(child: &Child, sig: Signal) -> Result<()> {
     let pid = child
         .id()
         .ok_or_else(|| crate::Error::Vector("Vector process has no PID".into()))?;
-
-    let raw = i32::try_from(pid).map_err(|_| {
-        crate::Error::Vector(format!("Vector PID {pid} does not fit a signal target"))
-    })?;
-    signal::kill(Pid::from_raw(raw), sig)
-        .map_err(|e| crate::Error::Vector(format!("failed to send {sig} to Vector: {e}")))?;
-
-    debug!(pid, signal = %sig, "sent signal to Vector");
-    Ok(())
-}
-
-/// Send SIGHUP to Vector for config reload.
-///
-/// # Errors
-///
-/// Returns [`crate::Error::Vector`] when the signal cannot be delivered.
-pub fn reload_vector(child: &Child) -> Result<()> {
-    send_signal(child, Signal::SIGHUP)
+    signal_pid(pid, sig)
 }
 
 /// Run the Vector subprocess lifecycle loop.

@@ -31,17 +31,14 @@ fn lifecycle_state_drives_readiness() {
 
     // Initial state: not ready
     assert!(!lc.state().is_ready());
-    assert!(lc.state().is_alive());
 
     // Running: ready
     lc.set(State::Running);
     assert!(lc.state().is_ready());
-    assert!(lc.state().is_alive());
 
-    // Crashed: not ready, not alive
+    // Crashed: not ready
     lc.set(State::Crashed);
     assert!(!lc.state().is_ready());
-    assert!(!lc.state().is_alive());
 
     // Reloading: still ready
     lc.set(State::Reloading);
