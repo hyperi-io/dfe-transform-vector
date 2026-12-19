@@ -110,7 +110,6 @@ fn smoke_metrics_render_after_state_transitions() {
     metrics.record_config_reload("failure");
     metrics.record_config_validation_error();
     metrics.set_lifecycle_state(State::Running);
-    metrics.uptime_seconds.set(123.456);
 
     // Render via the shared manager (the runtime renders the same way in prod)
     let output = manager.render();
@@ -343,17 +342,24 @@ fn cli_emit_dockerfile_produces_output() {
 }
 
 #[test]
-fn cli_emit_contract_produces_json() {
+fn cli_generate_artefacts_writes_the_contract() {
+    let out = tempfile::tempdir().expect("output dir");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
-        .arg("emit-contract")
+        .args(["generate-artefacts", "--output-dir"])
+        .arg(out.path())
         .output()
         .expect("failed to run binary");
 
-    assert!(output.status.success(), "emit-contract failed");
-    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("dfe-transform-vector"),
-        "emit-contract should produce JSON with app name"
+        output.status.success(),
+        "generate-artefacts failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let contract = std::fs::read_to_string(out.path().join("deployment-contract.json"))
+        .expect("generate-artefacts should write the deployment contract");
+    assert!(
+        contract.contains("dfe-transform-vector"),
+        "the contract should name the app"
     );
 }
 

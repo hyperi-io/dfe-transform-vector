@@ -30,9 +30,6 @@ pub enum Error {
 
     #[error("transport error: {0}")]
     Transport(String),
-
-    #[error("shutdown requested")]
-    Shutdown,
 }
 
 /// Result type alias using our Error.
