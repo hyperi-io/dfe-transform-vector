@@ -44,7 +44,6 @@ fn metrics_completeness_all_expected_metrics_present() {
     metrics.record_config_reload("failure");
     metrics.record_config_validation_error();
     metrics.set_lifecycle_state(State::Running);
-    metrics.uptime_seconds.set(42.0);
 
     let output = manager.render();
 
@@ -56,8 +55,6 @@ fn metrics_completeness_all_expected_metrics_present() {
         // App-segment metrics (the wrapper adds the `transform_vector_` segment).
         "dfe_transform_vector_config_reloads_total",
         "dfe_transform_vector_lifecycle_state",
-        // Bare gauge
-        "dfe_uptime_seconds",
         // AppMetrics (from scalo)
         "dfe_info",
         "dfe_start_time_seconds",

@@ -91,15 +91,7 @@ fn load_from_file_list(files: &[String]) -> Result<Vec<LoadedTransform>> {
 fn load_files(paths: &[PathBuf]) -> Result<Vec<LoadedTransform>> {
     let mut transforms = Vec::with_capacity(paths.len());
     for path in paths {
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            crate::Error::Config(format!(
-                "failed to read transform file {}: {e}",
-                path.display()
-            ))
-        })?;
-        let origin = path.display().to_string();
-        let yaml: serde_json::Value =
-            scalo::yaml::from_str(&content, &origin, scalo::yaml::Profile::Config)?;
+        let yaml: serde_json::Value = scalo::yaml::from_path(path, scalo::yaml::Profile::Config)?;
         debug!(path = %path.display(), "loaded transform file");
         transforms.push(LoadedTransform {
             path: path.clone(),

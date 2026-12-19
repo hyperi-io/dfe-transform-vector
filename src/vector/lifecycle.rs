@@ -41,11 +41,6 @@ impl State {
         matches!(self, State::Running | State::Reloading)
     }
 
-    /// Whether the wrapper is alive (for liveness probe).
-    pub fn is_alive(&self) -> bool {
-        !matches!(self, State::Crashed)
-    }
-
     /// String representation for metrics labels.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -183,13 +178,5 @@ mod tests {
         assert!(State::Reloading.is_ready());
         assert!(!State::ShuttingDown.is_ready());
         assert!(!State::Crashed.is_ready());
-    }
-
-    #[test]
-    fn state_liveness() {
-        assert!(State::Initialising.is_alive());
-        assert!(State::Running.is_alive());
-        assert!(State::ShuttingDown.is_alive());
-        assert!(!State::Crashed.is_alive());
     }
 }
