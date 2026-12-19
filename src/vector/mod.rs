@@ -16,6 +16,6 @@ pub mod process;
 
 pub use lifecycle::{Lifecycle, State};
 pub use process::{
-    BackoffConfig, SPAWN_SETTLE, openssl_floor_path, run_lifecycle, spawn_vector, vector_args,
+    RESTART_BACKOFF, SPAWN_SETTLE, openssl_floor_path, run_lifecycle, spawn_vector, vector_args,
     write_openssl_floor,
 };
