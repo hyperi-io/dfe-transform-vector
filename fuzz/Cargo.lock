@@ -628,7 +628,6 @@ dependencies = [
  "clap",
  "metrics",
  "nix",
- "prometheus-parse",
  "scalo",
  "schemars",
  "serde",
@@ -2319,15 +2318,6 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
-]
-
-[[package]]
-name = "prometheus-parse"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf717838404ec34858429bad5debed9bf7267cc2ce1d90adf645a521e2ee0854"
-dependencies = [
- "jiff",
 ]
 
 [[package]]

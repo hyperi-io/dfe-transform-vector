@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use metrics::Label;
-use prometheus_parse::{Scrape, Value};
+use scalo::grippo::format::prometheus::{PrometheusLine, PrometheusReader};
+use scalo::grippo::parse::FieldBuffers;
 use scalo::transport::DEAD_LETTER_REJECTED;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -149,9 +150,10 @@ impl Derived {
 
 /// Fetch the exposition from Vector's `prometheus_exporter`.
 ///
-/// Raw HTTP/1.1 over TCP: the request is one line, the response is read to EOF
-/// under `Connection: close`, and pulling in an HTTP client crate for a
-/// loopback GET is not worth the build cost.
+/// Raw HTTP/1.1 over TCP: the request is one line and the response is read to
+/// EOF under `Connection: close`. scalo's `HttpClient` is no substitute: it
+/// reads `HTTP_PROXY`, so with one set it sends this loopback GET to the proxy
+/// and every scrape fails.
 ///
 /// # Errors
 ///
@@ -198,6 +200,116 @@ pub async fn fetch_exposition(address: &str) -> Result<String, String> {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
         .ok_or_else(|| format!("{address} returned a response with no body"))
+}
+
+/// One sample line of an exposition.
+struct Sample<'a> {
+    /// The metric name as written, a histogram's `_bucket`, `_sum` and `_count`
+    /// suffixes included.
+    name: &'a str,
+    /// The type of the family the last `# TYPE` line named, when this sample
+    /// belongs to it.
+    kind: Option<&'a str>,
+    /// The labels, sorted so a series keeps one registry key across ticks.
+    labels: &'a [(&'a str, &'a str)],
+    /// The sample's value.
+    value: f64,
+}
+
+impl<'a> Sample<'a> {
+    /// The value of the label `key`.
+    fn label(&self, key: &str) -> Option<&'a str> {
+        self.labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    /// Whether the sample is a total Vector counts, or has no type to say it is
+    /// not: what the derived totals and the reload counts read.
+    fn is_total(&self) -> bool {
+        matches!(self.kind, None | Some("counter" | "untyped" | "unknown"))
+    }
+
+    /// Whether the sample merges as a counter. A counter's type says so and a
+    /// gauge's says not. A histogram's buckets are cumulative counts. Every
+    /// other sample reads by its name: a total or a count is a counter, and the
+    /// rest a gauge, so a fractional `_sum` keeps its precision.
+    fn is_counter(&self) -> bool {
+        match self.kind {
+            Some("counter") => true,
+            Some("gauge") => false,
+            Some("histogram") if self.name.ends_with("_bucket") => true,
+            _ => self.name.ends_with("_total") || self.name.ends_with("_count"),
+        }
+    }
+}
+
+/// What reading an exposition found.
+#[derive(Debug, Default, Clone, Copy)]
+struct Reading {
+    /// Samples read.
+    samples: usize,
+    /// Lines that did not parse and were skipped.
+    skipped: usize,
+}
+
+/// Read every sample in `text` and hand each to `visit`.
+///
+/// A line that does not parse is skipped, so an odd line costs its own sample
+/// and not the exposition. `buffers` keep their allocations from one call to
+/// the next.
+fn read_samples(
+    text: &str,
+    buffers: &mut FieldBuffers,
+    mut visit: impl FnMut(&Sample<'_>),
+) -> Reading {
+    let mut reader = PrometheusReader::new();
+    let mut fields = std::mem::take(buffers).open_str(text);
+    let mut read = Reading::default();
+    for line in text.lines() {
+        fields.clear();
+        match reader.line(line.as_bytes(), &mut fields) {
+            Ok(PrometheusLine::Sample(_)) => {}
+            Ok(_) => continue,
+            Err(_) => {
+                read.skipped += 1;
+                continue;
+            }
+        }
+
+        let (mut name, mut kind, mut value) = (None, None, None);
+        let mut labels: Vec<(&str, &str)> = Vec::new();
+        for i in 0..fields.len() {
+            let (Some(field), Some(bytes)) = (fields.name_at(i), fields.bytes_at(i)) else {
+                continue;
+            };
+            let Ok(written) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            match field {
+                "name" => name = name.or(Some(written)),
+                "type" => kind = Some(written),
+                "value" => value = value.or_else(|| written.parse::<f64>().ok()),
+                _ => {
+                    if let Some(label) = field.strip_prefix("labels.") {
+                        labels.push((label, written));
+                    }
+                }
+            }
+        }
+        let (Some(name), Some(value)) = (name, value) else {
+            read.skipped += 1;
+            continue;
+        };
+        labels.sort_unstable();
+        visit(&Sample {
+            name,
+            kind,
+            labels: &labels,
+            value,
+        });
+        read.samples += 1;
+    }
+    *buffers = fields.close();
+    read
 }
 
 /// One Vector running total carried across Vector restarts.
@@ -320,13 +432,12 @@ impl Tracked {
 
 /// Merges expositions onto the global recorder, tick after tick.
 ///
-/// Carries the state one scrape cannot: the line buffer the parser drains, and
-/// the series already registered. A cached series costs a hash and an atomic
-/// store per tick -- the name and labels are built once, at first sight.
+/// Carries the state one scrape cannot: the parse buffers, and the series
+/// already registered. A cached series costs a hash and an atomic store per
+/// tick -- the name and labels are built once, at first sight.
 pub struct ExpositionMerger {
-    /// Reused across ticks. Only the spine survives -- prometheus-parse takes
-    /// owned lines and consumes them.
-    lines: Vec<std::io::Result<String>>,
+    /// Reused across ticks, so a parse allocates only for a larger exposition.
+    buffers: FieldBuffers,
     /// Merged series by hash of name plus sorted labels.
     series: HashMap<u64, Tracked>,
     expiry_ticks: u32,
@@ -348,7 +459,7 @@ impl ExpositionMerger {
     #[must_use]
     pub fn new(expiry_ticks: u32) -> Self {
         Self {
-            lines: Vec::new(),
+            buffers: FieldBuffers::new(),
             series: HashMap::new(),
             expiry_ticks,
             max_series: MAX_SERIES,
@@ -359,27 +470,22 @@ impl ExpositionMerger {
     /// Register every sample in `text` on the global recorder.
     ///
     /// Returns the throughput totals the derived app counters are built from.
-    /// An exposition that does not parse merges nothing, ages nothing, and logs
-    /// at debug.
+    /// A line that does not parse is skipped and logged at debug.
+    ///
+    /// A histogram arrives pre-aggregated, and the metrics crate's Histogram
+    /// takes observations, not buckets -- replaying them would re-bucket the
+    /// data through scalo's own summary and change the numbers. Each cumulative
+    /// bucket is republished as a counter instead, which round-trips the
+    /// exposition unchanged.
     pub fn merge(&mut self, text: &str) -> Derived {
-        self.lines.extend(text.lines().map(|l| Ok(l.to_string())));
-        let scrape = match Scrape::parse(self.lines.drain(..)) {
-            Ok(s) => s,
-            Err(e) => {
-                debug!(error = %e, "Vector exposition did not parse");
-                return Derived::default();
-            }
-        };
-
         self.tick();
 
         let mut derived = Derived::default();
-        // Label refs, reused across every sample in this exposition.
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
-
-        for sample in &scrape.samples {
-            if let Some(v) = counter_value(&sample.value) {
-                match (sample.metric.as_str(), sample.labels.get(COMPONENT_ID)) {
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let read = read_samples(text, &mut buffers, |sample| {
+            if sample.is_total() {
+                let v = sample.value;
+                match (sample.name, sample.label(COMPONENT_ID)) {
                     (VECTOR_RECEIVED, Some(SOURCE_LABEL)) => derived.received += v,
                     (VECTOR_SENT, Some(SINK_LABEL)) => derived.sent += v,
                     (VECTOR_RECEIVED, Some(SINK_LABEL)) => derived.sink_received += v,
@@ -392,48 +498,19 @@ impl ExpositionMerger {
                 }
             }
 
-            pairs.clear();
-            pairs.extend(sample.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            // Sorted so a series keeps one registry key across ticks --
-            // HashMap iteration order differs between map instances.
-            pairs.sort_unstable();
-
-            match &sample.value {
-                Value::Counter(v) => self.counter(&sample.metric, &pairs, *v),
-                Value::Gauge(v) => self.gauge(&sample.metric, &pairs, *v),
-                // A histogram arrives pre-aggregated, and the metrics crate's
-                // Histogram takes observations, not buckets -- replaying them
-                // would re-bucket the data through scalo's own summary and
-                // change the numbers. Republishing each cumulative bucket as a
-                // counter round-trips the exposition unchanged instead.
-                Value::Histogram(buckets) => {
-                    let name = format!("{}_bucket", sample.metric);
-                    for bucket in buckets {
-                        let le = format_le(bucket.less_than);
-                        let mut with_le = pairs.clone();
-                        with_le.push(("le", &le));
-                        self.counter(&name, &with_le, bucket.count);
-                    }
-                }
-                Value::Summary(quantiles) => {
-                    for q in quantiles {
-                        let quantile = q.quantile.to_string();
-                        let mut with_q = pairs.clone();
-                        with_q.push(("quantile", &quantile));
-                        self.gauge(&sample.metric, &with_q, q.count);
-                    }
-                }
-                // No TYPE line, which is also where a histogram's _sum and
-                // _count land. Integral totals stay counters. Anything else is
-                // a gauge so a fractional _sum keeps its precision.
-                Value::Untyped(v) => {
-                    if sample.metric.ends_with("_total") || sample.metric.ends_with("_count") {
-                        self.counter(&sample.metric, &pairs, *v);
-                    } else {
-                        self.gauge(&sample.metric, &pairs, *v);
-                    }
-                }
+            if sample.is_counter() {
+                self.counter(sample.name, sample.labels, sample.value);
+            } else {
+                self.gauge(sample.name, sample.labels, sample.value);
             }
+        });
+        self.buffers = buffers;
+        if read.skipped > 0 {
+            debug!(
+                skipped = read.skipped,
+                samples = read.samples,
+                "lines of Vector's exposition did not parse and were skipped"
+            );
         }
 
         self.expire();
@@ -843,15 +920,6 @@ pub fn spawn_vector_scrape_task(
     })
 }
 
-/// Serialise a bucket bound the way Prometheus spells it.
-fn format_le(bound: f64) -> String {
-    if bound.is_infinite() {
-        "+Inf".to_string()
-    } else {
-        bound.to_string()
-    }
-}
-
 /// Clamp an exposition float into the counter's integer domain.
 #[allow(
     clippy::cast_possible_truncation,
@@ -864,14 +932,6 @@ fn to_u64(v: f64) -> u64 {
         v as u64
     } else {
         0
-    }
-}
-
-/// The scalar behind a counter-shaped sample, if it has one.
-fn counter_value(value: &Value) -> Option<f64> {
-    match value {
-        Value::Counter(v) | Value::Untyped(v) => Some(*v),
-        _ => None,
     }
 }
 
@@ -892,36 +952,34 @@ pub struct ReloadCounts {
 }
 
 impl ReloadCounts {
-    /// Read the reload counters out of an exposition, or `None` when it does not
-    /// parse. A counter Vector has not incremented yet is absent, and reads 0.
+    /// Read the reload counters out of an exposition, or `None` when it holds
+    /// lines and none of them parses. A counter Vector has not incremented yet
+    /// is absent, and reads 0.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let scrape = Scrape::parse(text.lines().map(|l| Ok(l.to_string()))).ok()?;
         let mut counts = Self::default();
-        for sample in &scrape.samples {
-            let Some(v) = counter_value(&sample.value) else {
-                continue;
-            };
-            match sample.metric.as_str() {
-                VECTOR_RELOADED => counts.applied += v,
+        let read = read_samples(text, &mut FieldBuffers::new(), |sample| {
+            if !sample.is_total() {
+                return;
+            }
+            match sample.name {
+                VECTOR_RELOADED => counts.applied += sample.value,
                 VECTOR_ERRORS => {
                     let Some(code) = sample
-                        .labels
-                        .get(ERROR_CODE)
+                        .label(ERROR_CODE)
                         .filter(|c| RELOAD_ERROR_CODES.contains(c))
                     else {
-                        continue;
+                        return;
                     };
                     let key = sample
-                        .labels
-                        .get(REASON)
+                        .label(REASON)
                         .map_or_else(|| code.to_string(), |reason| format!("{code}/{reason}"));
-                    *counts.refused.entry(key).or_default() += v;
+                    *counts.refused.entry(key).or_default() += sample.value;
                 }
                 _ => {}
             }
-        }
-        Some(counts)
+        });
+        (read.samples > 0 || read.skipped == 0).then_some(counts)
     }
 
     /// The refusals that grew since `before`, by `error_code` and `reason`.
@@ -1451,27 +1509,97 @@ vector_rtt_seconds_count 9
         );
     }
 
+    /// Each sample merges as a total or a level by its `# TYPE` and its name,
+    /// and its labels come through as written, a bucket's `le` and a quantile
+    /// included.
     #[test]
-    fn the_line_buffer_is_reused_across_merges() {
-        let mut merger = ExpositionMerger::default();
-        merger.merge(EXPOSITION);
-        let capacity = merger.lines.capacity();
-        merger.merge(EXPOSITION);
-        assert!(
-            merger.lines.is_empty(),
-            "the buffer is drained by the parser"
-        );
-        assert_eq!(
-            merger.lines.capacity(),
-            capacity,
-            "the second merge reallocated the line buffer"
-        );
+    fn samples_merge_by_type_and_name_with_their_labels_as_written() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let text = "\
+# TYPE vector_rtt_seconds histogram
+vector_rtt_seconds_bucket{component_id=\"a\",le=\"0.005\"} 3
+vector_rtt_seconds_bucket{component_id=\"a\",le=\"+Inf\"} 9
+vector_rtt_seconds_sum{component_id=\"a\"} 0.42
+vector_rtt_seconds_count{component_id=\"a\"} 9
+# TYPE vector_size_bytes summary
+vector_size_bytes{quantile=\"0.5\"} 12
+vector_size_bytes_sum 24
+vector_size_bytes_count 2
+# TYPE vector_open gauge
+vector_open 5
+# TYPE vector_events_total counter
+vector_events_total 7
+vector_untyped_total 8
+vector_untyped_level 1.5
+";
+        metrics::with_local_recorder(&recorder, || {
+            ExpositionMerger::default().merge(text);
+        });
+
+        let mut merged: Vec<(String, String, bool)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, _, _, value)| {
+                let labels: Vec<String> = key
+                    .key()
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                (
+                    key.key().name().to_string(),
+                    labels.join(","),
+                    matches!(value, DebugValue::Counter(_)),
+                )
+            })
+            .collect();
+        merged.sort();
+
+        let want = [
+            ("vector_events_total", "", true),
+            ("vector_open", "", false),
+            ("vector_rtt_seconds_bucket", "component_id=a,le=+Inf", true),
+            ("vector_rtt_seconds_bucket", "component_id=a,le=0.005", true),
+            ("vector_rtt_seconds_count", "component_id=a", true),
+            ("vector_rtt_seconds_sum", "component_id=a", false),
+            ("vector_size_bytes", "quantile=0.5", false),
+            ("vector_size_bytes_count", "", true),
+            ("vector_size_bytes_sum", "", false),
+            ("vector_untyped_level", "", false),
+            ("vector_untyped_total", "", true),
+        ]
+        .map(|(name, labels, counter)| (name.to_string(), labels.to_string(), counter));
+        assert_eq!(merged, want);
     }
 
+    /// A line that does not parse costs its own sample and not the exposition.
     #[test]
-    fn infinite_bucket_bound_renders_as_prometheus_spells_it() {
-        assert_eq!(format_le(f64::INFINITY), "+Inf");
-        assert_eq!(format_le(0.005), "0.005");
+    fn a_line_that_does_not_parse_is_skipped_and_the_rest_merges() {
+        let text = "\
+# TYPE vector_component_received_events_total counter
+vector_component_received_events_total{component_id=\"dfe_source\"} 85
+not an exposition {
+vector_component_sent_events_total{component_id=\"dfe_sink\"} 84
+vector_broken{component_id=\"dfe_sink\" 1
+# TYPE vector_odd nonsense
+";
+        let derived = ExpositionMerger::default().merge(text);
+        assert_eq!((derived.received, derived.sent), (85.0, 84.0));
+    }
+
+    /// Reload counts read an empty exposition as none, and text with no sample
+    /// in it as not an exposition.
+    #[test]
+    fn reload_counts_tell_an_empty_exposition_from_one_that_does_not_parse() {
+        assert_eq!(ReloadCounts::parse(""), Some(ReloadCounts::default()));
+        assert_eq!(
+            ReloadCounts::parse("# HELP vector_reloaded_total reloads\n"),
+            Some(ReloadCounts::default())
+        );
+        assert_eq!(ReloadCounts::parse("<html>not metrics {</html>\n"), None);
     }
 
     #[test]
@@ -1534,21 +1662,11 @@ vector_rtt_seconds_count 9
         }
         let uncached = uncached_start.elapsed();
 
-        // The floor: what prometheus-parse alone costs on the same input.
-        let mut lines: Vec<std::io::Result<String>> = Vec::new();
-        let parse_start = std::time::Instant::now();
-        for _ in 0..rounds {
-            lines.extend(text.lines().map(|l| Ok(l.to_string())));
-            let _ = Scrape::parse(lines.drain(..));
-        }
-        let parse = parse_start.elapsed();
-
         println!(
-            "lines={} rounds={rounds} per_merge={:?} uncached={:?} parse_floor={:?}",
+            "lines={} rounds={rounds} per_merge={:?} uncached={:?}",
             text.lines().count(),
             elapsed / rounds,
             uncached / rounds,
-            parse / rounds
         );
     }
 }
