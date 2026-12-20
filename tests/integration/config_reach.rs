@@ -258,22 +258,23 @@ fn a_librdkafka_option_the_generator_overwrites_or_a_credential_is_refused() {
 }
 
 /// The check tracks what the generator actually derives, so it must not turn
-/// into a blanket denylist: with SASL off nothing writes `sasl.mechanism`, and
-/// setting it by hand is legitimate.
+/// into a blanket denylist: with `skip_verify` off nothing writes
+/// `enable.ssl.certificate.verification`, and setting it by hand is legitimate.
+/// A hand-set `sasl.mechanism` can't stand in: scalo refuses one with SASL off.
 #[test]
 fn a_librdkafka_option_the_generator_leaves_alone_is_accepted() {
     let mut config = valid_config();
     config
         .source
         .librdkafka_options
-        .insert("sasl.mechanism".into(), "GSSAPI".into());
+        .insert("enable.ssl.certificate.verification".into(), "true".into());
     config
         .source
         .librdkafka_options
         .insert("fetch.min.bytes".into(), "2097152".into());
     config
         .validate()
-        .expect("SASL is off, so nothing derives sasl.mechanism");
+        .expect("skip_verify is off, so nothing derives the verification switch");
 }
 
 #[test]

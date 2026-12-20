@@ -675,8 +675,8 @@ pub fn generate_observability_yaml(address: &str) -> Value {
 /// happen in silence -- `librdkafka_options` is documented as the layer above
 /// everything, and for these keys it is not.
 ///
-/// Condition-aware on purpose: with SASL off nothing derives `sasl.mechanism`,
-/// so setting it by hand is legitimate and stays allowed.
+/// Condition-aware on purpose: with `skip_verify` off nothing derives
+/// `enable.ssl.certificate.verification`, so setting it by hand stays allowed.
 #[must_use]
 pub fn derived_source_options(source: &SourceConfig) -> Vec<(&'static str, &'static str)> {
     let mut derived = Vec::new();

@@ -338,6 +338,16 @@ fn cli_emit_dockerfile_produces_output() {
         has_tagged_from,
         "emit-dockerfile should produce a Dockerfile with a tagged FROM line"
     );
+    // The CLI answers scalo's `emit-dockerfile` with the Vector layer spliced in.
+    let committed = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Dockerfile"),
+    )
+    .expect("read Dockerfile");
+    assert_eq!(
+        stdout.trim(),
+        committed.trim(),
+        "emit-dockerfile must print the committed Dockerfile, Vector layer included"
+    );
 }
 
 #[test]
