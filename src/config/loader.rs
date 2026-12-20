@@ -101,7 +101,7 @@ impl SaslMechanism {
 }
 
 /// Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage
-/// reads one shape. Vector's Kafka client takes the CA file and the client
+/// reads the same keys. Vector's Kafka client takes the CA file and the client
 /// pair. `generate::build_tls_block` says what reaches it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
