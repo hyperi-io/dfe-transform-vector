@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
-use scalo::deployment::generate_compose_fragment;
 use scalo::logger::security::{self, SecurityEvent, SecurityOutcome};
 use scalo::tls::{ClientTlsConfig, TlsException};
 use scalo::version_check::VersionCheckConfig;
@@ -96,14 +95,6 @@ enum AppCommand {
         /// `run` would have put it rather than somewhere else.
         dir: Option<String>,
     },
-
-    /// Generate the Dockerfile, with the Vector layer, to stdout.
-    #[command(name = "emit-dockerfile")]
-    EmitDockerfile,
-
-    /// Generate the Docker Compose fragment to stdout.
-    #[command(name = "emit-compose")]
-    EmitCompose,
 }
 
 impl ServiceApp for App {
@@ -196,20 +187,11 @@ async fn main() {
     // ServiceApp lifecycle (these don't need the full logging/config/run pipeline)
     if let Some(ref cmd) = app.command {
         match cmd {
-            AppCommand::EmitDockerfile => {
+            // scalo's `emit-dockerfile` prints the generator's Dockerfile alone,
+            // and the image needs the Vector layer spliced into it.
+            AppCommand::Standard(StandardCommand::EmitDockerfile) => {
                 match deployment::emit_dockerfile() {
                     Ok(dockerfile) => println!("{dockerfile}"),
-                    Err(e) => {
-                        eprintln!("error: the deployment contract is invalid: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            AppCommand::EmitCompose => {
-                let contract = deployment::contract();
-                match generate_compose_fragment(&contract) {
-                    Ok(compose) => println!("{compose}"),
                     Err(e) => {
                         eprintln!("error: the deployment contract is invalid: {e}");
                         std::process::exit(1);
