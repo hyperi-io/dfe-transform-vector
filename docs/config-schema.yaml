@@ -618,7 +618,7 @@ $defs:
   TlsConfig:
     description: |-
       Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage
-      reads one shape. Vector's Kafka client takes the CA file and the client
+      reads the same keys. Vector's Kafka client takes the CA file and the client
       pair. `generate::build_tls_block` says what reaches it.
     type: object
     properties:
