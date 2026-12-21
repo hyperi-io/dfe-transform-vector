@@ -32,7 +32,7 @@ path = "src/bin/pgo_driver.rs"
 required-features = ["pgo-driver"]
 
 [dependencies]
-tokio = { version = ">=1.54.1, <2", features = ["full"] }
+tokio = { version = ">=1.54.2, <2", features = ["full"] }
 tokio-util = { version = ">=0.7.20, <0.8", features = ["rt"] }
 
 # `health` is REQUIRED for a truthful `/readyz`. `transport-kafka` is for its
@@ -98,11 +98,11 @@ scalo = { version = ">=2.14.83, <3", features = [
 # The repo's own .env for the live-broker tests. The binary's .env is read by scalo's cascade.
 dotenvy = ">=0.15.7, <0.16"
 # A stand-in Vector source for the bridge tests, on the tonic scalo builds.
-tonic = { version = ">=0.14.9, <0.15", features = ["gzip"] }
+tonic = { version = ">=0.14.10, <0.15", features = ["gzip"] }
 # Encodes and decodes the push request the fuzz bodies and their seed test check.
 prost = ">=0.14.6, <0.15"
 # Reads back what the app counted, on the crate the Prometheus exporter builds.
-metrics-util = { version = ">=0.20.4, <0.21", default-features = false, features = [
+metrics-util = { version = ">=0.21.0, <0.22", default-features = false, features = [
     "debugging",
 ] }
 # Scoped env-var set and restore for the instr bench's digest test.
