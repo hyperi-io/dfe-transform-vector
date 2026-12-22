@@ -3,6 +3,44 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.0.70](https://github.com/hyperi-io/dfe-transform-vector/compare/v1.0.69...v1.0.70) (2026-12-22)
+
+### What's Changed
+* fix: rebuild on scalo 2.14.54 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/193
+* fix: rebuild on scalo 2.14.55 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/194
+* fix: rebuild on scalo 2.14.63 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/195
+* fix: rebuild on scalo 2.14.64 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/196
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/202
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/197
+* fix(build): add pclmulqdq to the local x86_64 CPU floor by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/198
+* fix(test): wait for the restart counter to move by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/201
+* fix: add TLS to the gRPC Push listener and sink by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/199
+* fix(kafka): read scalo's client tls section by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/200
+* fix(kafka): give Vector's Kafka clients the TLS profile by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/203
+* fix(deps): update rust-dependencies by @renovate[bot] in https://github.com/hyperi-io/dfe-transform-vector/pull/204
+* fix(deps): move Vector to 0.62.0 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/206
+* fix(security): move serde_json to 1.0.157 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/207
+* fix: add production plaintext opt-ins by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/208
+* fix(kafka): support scalo TLS exceptions per side by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/209
+* fix(tls): add a releases exception to the version check by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/210
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/211
+* fix(deps): move serde to 1.0.230 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/212
+* fix(security): dead-letter an event too deep for Vector to decode by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/213
+* fix(security): validate exporter and topics, DLQ rejected runs by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/214
+* test(fuzz): add bridge and scrape fuzz targets by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/215
+* fix: move to scalo 2.14.81 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/218
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/219
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/220
+* fix: remove dead code from the supervisor by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/221
+* fix: load the config through scalo's typed loader by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/222
+* fix: restart Vector on scalo's backoff schedule by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/223
+* fix: read Vector's exposition with grippo by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/224
+* fix(docs): redraw four diagrams to the house style by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/225
+* test(bench): add the instr bench on bench-harness by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/226
+* fix(deps): take scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/227
+* fix(docs): name the Kafka TLS keys in the config schema by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/228
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vector/pull/230
+
 ## [1.0.69](https://github.com/hyperi-io/dfe-transform-vector/compare/v1.0.68...v1.0.69) (2026-12-01)
 
 ### What's Changed
