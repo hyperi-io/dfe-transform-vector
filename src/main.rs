@@ -40,6 +40,7 @@ use dfe_transform_vector::config::validate::{
 };
 use dfe_transform_vector::deployment;
 use dfe_transform_vector::health;
+use dfe_transform_vector::metrics::pressure::{PressureFeed, scaling_components};
 use dfe_transform_vector::metrics::scrape::spawn_vector_scrape_task;
 use dfe_transform_vector::metrics::{
     WrapperMetrics, spawn_circuit_gate_task, spawn_lifecycle_gauge_task,
@@ -136,6 +137,10 @@ impl ServiceApp for App {
 
     fn work_state(&self, config: &Config) -> scalo::lifecycle::WorkState {
         config.work_state()
+    }
+
+    fn scaling_components(&self, config: &Config) -> Vec<scalo::ScalingComponent> {
+        scaling_components(config)
     }
 
     async fn run_service(
@@ -315,23 +320,20 @@ async fn run_transform_service(
     // (the runtime's server has no pre-scrape hook, so we push).
     spawn_lifecycle_gauge_task(metrics.clone(), &lifecycle);
 
-    // Drive scalo's ScalingPressure circuit gate from lifecycle
-    // transitions. A dead Vector subprocess opens the circuit so
-    // scaling_pressure pins to 0 -- more pods cannot help a down subprocess.
-    // This is the one local scale signal a Vector supervisor genuinely owns;
-    // Vector itself owns the Kafka consumer, so the engine's inbound
-    // transport is `other` (CPU-driven default). See `scaling:` in config.
-    // (crashes_total / restarts_total are counted at the source inside
-    // run_lifecycle, not here -- the watch channel coalesces fast restarts.)
-    // `runtime.scaling` is `None` when the scaling engine is disabled/absent;
-    // the gate task skips itself in that case.
-    spawn_circuit_gate_task(&lifecycle, runtime.scaling.clone());
-
     // Merge Vector's loopback exporter into this registry on scalo's own
     // metrics interval, so vector_* rides /metrics and the OTLP push. The same
-    // scrape tells readiness whether the sink is still delivering.
+    // scrape tells readiness whether the sink is still delivering, and feeds
+    // the scaling pressure.
     let sink_stalled = Arc::new(AtomicBool::new(false));
     health::register_sink_progress(sink_stalled.clone());
+
+    // A dead Vector subprocess or a stalled sink pins scaling_pressure to 0.
+    // `runtime.scaling` is `None` when the scaling engine is disabled.
+    spawn_circuit_gate_task(&lifecycle, sink_stalled.clone(), runtime.scaling.clone());
+    let pressure_feed = runtime
+        .scaling
+        .clone()
+        .map(|pressure| PressureFeed::new(pressure, Arc::clone(&runtime.memory_guard), &config));
 
     // Shared Vector PID: the reload loop signals it, and the scrape reads a
     // change in it as a restarted Vector.
@@ -344,6 +346,7 @@ async fn run_transform_service(
         std::time::Duration::from_secs(config.metrics.sink_stall_secs),
         sink_stalled,
         vector_pid.clone(),
+        pressure_feed,
     );
 
     // Shutdown signal channel

@@ -21,6 +21,7 @@
 //! the app-segment gauges render `dfe_transform_vector_<name>`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dfe_transform_vector::metrics::WrapperMetrics;
 use dfe_transform_vector::vector::Lifecycle;
@@ -155,8 +156,12 @@ async fn circuit_gate_tracks_vector_health() {
         vec![ScalingComponent::new("cpu", 1.0, 1.0)],
     ));
 
-    let handle =
-        dfe_transform_vector::metrics::spawn_circuit_gate_task(&lifecycle, Some(pressure.clone()));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let handle = dfe_transform_vector::metrics::spawn_circuit_gate_task(
+        &lifecycle,
+        stalled.clone(),
+        Some(pressure.clone()),
+    );
 
     // Seed: Initialising is not ready, so the circuit starts OPEN.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -180,6 +185,19 @@ async fn circuit_gate_tracks_vector_health() {
         !pressure.snapshot().circuit_open,
         "circuit should stay closed while Reloading (still serving)"
     );
+
+    // A stalled sink opens it, and a delivering one closes it again.
+    for open in [true, false] {
+        stalled.store(open, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while pressure.snapshot().circuit_open != open {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the circuit never read stalled = {open}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 
     // Crash -> circuit opens (more pods cannot help a down subprocess).
     lifecycle.set(State::Crashed);
@@ -446,6 +464,7 @@ async fn unreachable_exporter_counts_and_does_not_panic() {
         Duration::from_millis(1),
         stalled.clone(),
         Arc::new(std::sync::Mutex::new(None)),
+        None,
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!task.is_finished(), "the scrape loop must survive failures");
@@ -504,6 +523,7 @@ async fn a_sink_the_broker_refuses_everything_is_not_ready_and_counts_rejected()
         Duration::from_millis(300),
         stalled.clone(),
         Arc::new(std::sync::Mutex::new(None)),
+        None,
     );
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -582,6 +602,7 @@ async fn a_restart_the_supervisor_records_rebases_a_total_that_never_fell() {
         Duration::ZERO,
         Arc::new(AtomicBool::new(false)),
         Arc::clone(&pid),
+        None,
     );
     let merged = || {
         manager

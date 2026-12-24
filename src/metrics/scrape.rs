@@ -39,6 +39,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+use super::pressure::PressureFeed;
 use super::{TOO_LARGE, WrapperMetrics, count_dropped_dead_letters};
 use crate::config::failed::{FAILED_FILTER_LABEL, FAILED_RETURN_LABEL};
 use crate::config::generate::{DLQ_SINK_LABEL, SINK_LABEL, SIZE_CAP_LABEL, SOURCE_LABEL};
@@ -57,6 +58,19 @@ const VECTOR_ERRORS: &str = "vector_component_errors_total";
 
 /// Vector label naming the pipeline component a sample belongs to.
 const COMPONENT_ID: &str = "component_id";
+
+/// Vector label naming the sink a buffer belongs to.
+const BUFFER_ID: &str = "buffer_id";
+
+/// Vector's per-partition gauge of the records a consumer has not committed.
+const VECTOR_LAG: &str = "vector_kafka_consumer_lag";
+
+/// The size and capacity gauges of Vector's sink buffers: a memory buffer is
+/// capped in events, a disk buffer in bytes.
+const VECTOR_BUFFER_EVENTS: &str = "vector_buffer_size_events";
+const VECTOR_BUFFER_MAX_EVENTS: &str = "vector_buffer_max_size_events";
+const VECTOR_BUFFER_BYTES: &str = "vector_buffer_size_bytes";
+const VECTOR_BUFFER_MAX_BYTES: &str = "vector_buffer_max_size_bytes";
 
 /// Vector's counter of config reloads it applied.
 const VECTOR_RELOADED: &str = "vector_reloaded_total";
@@ -131,6 +145,30 @@ pub struct Derived {
     /// `vector_component_discarded_events_total` on the failed-record filter:
     /// records a transform aborted.
     pub aborted: f64,
+    /// `vector_kafka_consumer_lag` on the wrapper's source, summed over the
+    /// partitions that report one.
+    pub source_lag: f64,
+    /// How full the sink's buffer is, from 0 to 1.
+    pub buffer_fill: f64,
+}
+
+/// The sink buffer's size and capacity, by events and by bytes.
+#[derive(Debug, Default)]
+struct SinkBuffer {
+    events: f64,
+    max_events: f64,
+    bytes: f64,
+    max_bytes: f64,
+}
+
+impl SinkBuffer {
+    /// The fuller of the two, 0 where Vector reports no capacity.
+    fn fill(&self) -> f64 {
+        let ratio = |used: f64, max: f64| if max > 0.0 { used / max } else { 0.0 };
+        ratio(self.events, self.max_events)
+            .max(ratio(self.bytes, self.max_bytes))
+            .min(1.0)
+    }
 }
 
 impl Derived {
@@ -413,6 +451,8 @@ impl LifetimeTotals {
             dlq_discarded: self.dlq_discarded.lifetime(derived.dlq_discarded),
             returned: self.returned.lifetime(derived.returned),
             aborted: self.aborted.lifetime(derived.aborted),
+            source_lag: derived.source_lag,
+            buffer_fill: derived.buffer_fill,
         }
     }
 }
@@ -499,8 +539,22 @@ impl ExpositionMerger {
         self.tick();
 
         let mut derived = Derived::default();
+        let mut sink_buffer = SinkBuffer::default();
         let mut buffers = std::mem::take(&mut self.buffers);
         let read = read_samples(text, &mut buffers, |sample| {
+            if sample.label(BUFFER_ID) == Some(SINK_LABEL) {
+                match sample.name {
+                    VECTOR_BUFFER_EVENTS => sink_buffer.events += sample.value,
+                    VECTOR_BUFFER_MAX_EVENTS => sink_buffer.max_events += sample.value,
+                    VECTOR_BUFFER_BYTES => sink_buffer.bytes += sample.value,
+                    VECTOR_BUFFER_MAX_BYTES => sink_buffer.max_bytes += sample.value,
+                    _ => {}
+                }
+            }
+            // librdkafka reports -1 for a partition it has no lag for.
+            if sample.name == VECTOR_LAG && sample.label(COMPONENT_ID) == Some(SOURCE_LABEL) {
+                derived.source_lag += sample.value.max(0.0);
+            }
             if sample.is_total() {
                 let v = sample.value;
                 match (sample.name, sample.label(COMPONENT_ID)) {
@@ -534,6 +588,7 @@ impl ExpositionMerger {
         }
 
         self.expire();
+        derived.buffer_fill = sink_buffer.fill();
         derived
     }
 
@@ -851,6 +906,12 @@ impl SinkProgress {
 /// `vector_pid` is the supervisor's record of the running Vector. A PID other
 /// than the last one scraped is a restarted Vector, whose totals start again
 /// from zero whether or not they have passed the old ones.
+///
+/// Each exposition also feeds `scaling`, when the scaling engine is on.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one thing the task shares with the supervisor"
+)]
 pub fn spawn_vector_scrape_task(
     metrics: Arc<WrapperMetrics>,
     address: String,
@@ -859,6 +920,7 @@ pub fn spawn_vector_scrape_task(
     stall_after: Duration,
     stalled: Arc<AtomicBool>,
     vector_pid: Arc<Mutex<Option<u32>>>,
+    mut scaling: Option<PressureFeed>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -898,7 +960,11 @@ pub fn spawn_vector_scrape_task(
                 Ok(body) => {
                     scraped_pid = pid.or(scraped_pid);
                     let derived = merger.merge(&body);
-                    apply_derived(&metrics, &lifetime.carry(&derived));
+                    let carried = lifetime.carry(&derived);
+                    apply_derived(&metrics, &carried);
+                    if let Some(feed) = &mut scaling {
+                        feed.observe(&carried, Instant::now());
+                    }
                     for drops in &mut dead_letters {
                         drops.record(&derived);
                     }
@@ -1046,6 +1112,35 @@ vector_buffer_events 7
             },
             "sent must come from the sink, not the source"
         );
+    }
+
+    /// The lag sums the source's partitions, leaving out librdkafka's -1, and
+    /// the buffer is how full the Kafka sink's is, by events or by bytes.
+    #[test]
+    fn the_source_lag_and_the_sink_buffer_are_read_for_the_scaling_pressure() {
+        let memory = "\
+# TYPE vector_kafka_consumer_lag gauge
+vector_kafka_consumer_lag{component_id=\"dfe_source\",topic_id=\"t\",partition_id=\"0\"} 40
+vector_kafka_consumer_lag{component_id=\"dfe_source\",topic_id=\"t\",partition_id=\"1\"} -1
+vector_kafka_consumer_lag{component_id=\"dfe_source\",topic_id=\"t\",partition_id=\"2\"} 2
+vector_kafka_consumer_lag{component_id=\"user_source\",topic_id=\"u\",partition_id=\"0\"} 900
+# TYPE vector_buffer_size_events gauge
+vector_buffer_size_events{buffer_id=\"dfe_sink\",stage=\"0\"} 125
+vector_buffer_size_events{buffer_id=\"dfe_dlq_sink\",stage=\"0\"} 500
+# TYPE vector_buffer_max_size_events gauge
+vector_buffer_max_size_events{buffer_id=\"dfe_sink\",stage=\"0\"} 500
+vector_buffer_max_size_events{buffer_id=\"dfe_dlq_sink\",stage=\"0\"} 500
+";
+        let disk = "\
+# TYPE vector_buffer_size_bytes gauge
+vector_buffer_size_bytes{buffer_id=\"dfe_sink\",stage=\"0\"} 300
+# TYPE vector_buffer_max_size_bytes gauge
+vector_buffer_max_size_bytes{buffer_id=\"dfe_sink\",stage=\"0\"} 400
+";
+        let derived = ExpositionMerger::default().merge(memory);
+        assert_eq!(derived.source_lag, 42.0);
+        assert_eq!(derived.buffer_fill, 0.25);
+        assert_eq!(ExpositionMerger::default().merge(disk).buffer_fill, 0.75);
     }
 
     /// A record Vector rejected, or the size cap held back, is counted as

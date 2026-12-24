@@ -23,7 +23,12 @@
 //! alongside the wrapper's own metrics. Nothing outside the pod needs 9598,
 //! and no second Prometheus target or PodMonitor selector is involved.
 
+pub mod pressure;
 pub mod scrape;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use metrics::Counter;
 use scalo::metrics::MetricsManager;
@@ -35,6 +40,9 @@ use tracing::debug;
 
 use crate::vector::Lifecycle;
 use crate::vector::lifecycle::State;
+
+/// How often the circuit gate reads the sink's stall flag.
+const STALL_POLL: Duration = Duration::from_secs(1);
 
 /// scalo's counter of records dropped with nowhere to go, by `reason`.
 pub const DEAD_LETTERS_DROPPED: &str = "pipeline_dead_letters_dropped_total";
@@ -227,14 +235,10 @@ pub fn spawn_lifecycle_gauge_task(
 /// Drive scalo's `ScalingPressure` circuit gate from Vector subprocess
 /// lifecycle transitions.
 ///
-/// This is a Vector SUPERVISOR -- Vector owns the Kafka consumer, not this
-/// process -- so scalo's scaling engine inbound transport is `other`
-/// and the smart default is CPU-driven. The one local scale signal the
-/// supervisor genuinely owns is Vector subprocess health: when the
-/// subprocess is NOT serving traffic (crashed / starting / shutting down)
-/// the circuit is OPENED, which pins `scaling_pressure` to 0 -- more pods
-/// cannot help a down subprocess. Healthy (running / reloading) closes the
-/// circuit and lets CPU drive scale-out.
+/// The circuit opens, which pins `scaling_pressure` to 0, while the subprocess
+/// is not serving traffic (crashed, starting or shutting down) or `sink_stalled`
+/// is set, because more pods can't help either. Otherwise it is closed and
+/// [`pressure::PressureFeed`] drives the value.
 ///
 /// Circuit state is idempotent (only the latest lifecycle state matters),
 /// so the watch channel's value-coalescing is harmless here. The
@@ -250,7 +254,8 @@ pub fn spawn_lifecycle_gauge_task(
 /// the lifecycle drops all senders.
 pub fn spawn_circuit_gate_task(
     lifecycle: &Lifecycle,
-    pressure: Option<std::sync::Arc<scalo::ScalingPressure>>,
+    sink_stalled: Arc<AtomicBool>,
+    pressure: Option<Arc<scalo::ScalingPressure>>,
 ) -> tokio::task::JoinHandle<()> {
     let Some(pressure) = pressure else {
         // Scaling engine disabled -- nothing to gate. Return a handle that is
@@ -260,14 +265,20 @@ pub fn spawn_circuit_gate_task(
 
     let mut rx: watch::Receiver<State> = lifecycle.subscribe();
     tokio::spawn(async move {
-        // Seed the circuit from the initial state (not ready at startup).
-        pressure.set_circuit_open(!rx.borrow().is_ready());
-
-        while rx.changed().await.is_ok() {
-            let state = *rx.borrow();
-            let open = !state.is_ready();
+        let mut poll = tokio::time::interval(STALL_POLL);
+        let mut was = None;
+        loop {
+            let state = *rx.borrow_and_update();
+            let open = !state.is_ready() || sink_stalled.load(Ordering::Relaxed);
             pressure.set_circuit_open(open);
-            debug!(?state, circuit_open = open, "scaling circuit gate updated");
+            if was != Some(open) {
+                debug!(?state, circuit_open = open, "scaling circuit gate updated");
+                was = Some(open);
+            }
+            tokio::select! {
+                changed = rx.changed() => if changed.is_err() { break },
+                _ = poll.tick() => {}
+            }
         }
     })
 }

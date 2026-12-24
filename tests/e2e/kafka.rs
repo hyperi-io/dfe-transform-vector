@@ -31,6 +31,7 @@
 
 use std::fs;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dfe_transform_vector::config::assembler;
@@ -47,6 +48,7 @@ use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use crate::common::{CERTIFICATE_VERIFICATION_KEY, KafkaFixture, vector_binary_path};
 
@@ -78,17 +80,16 @@ fn write_enrich_transform(dir: &std::path::Path) {
     .expect("write enrich transform");
 }
 
-/// Build a `dfe-transform-vector` Config that mirrors a scalo `KafkaConfig`.
 /// Claim an ephemeral loopback address for Vector's `prometheus_exporter`.
 ///
-/// The default 9598 collides with anything else running on the host, and the
-/// wrapper now drives the exporter address from config.
+/// The default 9598 collides with anything else running on the host.
 fn free_loopback_addr() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     format!("127.0.0.1:{}", addr.port())
 }
 
+/// Build a `dfe-transform-vector` Config that mirrors a scalo `KafkaConfig`.
 fn config_from_kafka_test_config(
     kf: &KafkaConfig,
     source_topic: &str,
@@ -582,7 +583,7 @@ async fn e2e_a_default_sink_carries_2_mib_and_counts_a_record_grown_past_the_cei
         .spawn()
         .expect("spawn vector");
 
-    let outcome = run_ceiling_assertions(
+    let outcome = Box::pin(run_ceiling_assertions(
         &kf_base,
         &CeilingTopics {
             source: &source_topic,
@@ -593,7 +594,7 @@ async fn e2e_a_default_sink_carries_2_mib_and_counts_a_record_grown_past_the_cei
         &suffix,
         &exporter_addr,
         cap,
-    )
+    ))
     .await;
 
     let _ = vector_child.start_kill();
@@ -1581,4 +1582,278 @@ async fn e2e_a_record_a_broker_refuses_for_good_is_counted_as_rejected() {
         assert!(committed, "{name}: the offset did not move past the record");
         assert_eq!(counted, 1, "{name}: the refusal is not counted");
     }
+}
+
+/// How long the pressure is watched: the lag is fed from the second scrape, 30 s
+/// in, so this takes five readings of it.
+const WATCH: Duration = Duration::from_secs(90);
+
+/// Records waiting on the pipeline that can't deliver, at the lag saturation.
+const BACKLOG: i64 = 100_000;
+
+/// The shipped binary running a pass-through transform on its own topics.
+struct Supervised {
+    source: String,
+    group: String,
+    admin: KafkaAdmin,
+    ops_addr: String,
+    child: tokio::process::Child,
+    _work: TempDir,
+}
+
+impl Supervised {
+    /// `backlog` records wait on the source before the pipeline starts, and
+    /// `sink_brokers` replaces the brokers it delivers to.
+    async fn start(
+        fixture: &KafkaFixture,
+        vector_bin: &std::path::Path,
+        name: &str,
+        sink_brokers: Option<&str>,
+        backlog: i64,
+    ) -> Self {
+        let suffix = unique_suffix();
+        let source = format!("dfe_e2e_{name}_src_{suffix}");
+        let sink = format!("dfe_e2e_{name}_sink_{suffix}");
+        let group = format!("dfe-e2e-{name}-{suffix}");
+        let mut admin_cfg = fixture.config.clone();
+        admin_cfg.group = group.clone();
+        let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
+        admin
+            .create_topics(&[(&source, 1, 1), (&sink, 1, 1)])
+            .await
+            .expect("create topics");
+
+        if backlog > 0 {
+            let broker = fixture.broker().expect("a broker container");
+            let produce = format!(
+                "seq 1 {backlog} | sed 's/.*/{{\"id\":\"&\"}}/' | \
+                 /opt/kafka/bin/kafka-console-producer.sh \
+                 --bootstrap-server localhost:9093 --topic {source}"
+            );
+            let _ = broker.exec(&["sh", "-c", &produce]);
+            // A group with no committed offset has no lag to report.
+            let _ = broker.exec(&[
+                "/opt/kafka/bin/kafka-consumer-groups.sh",
+                "--bootstrap-server",
+                "localhost:9093",
+                "--group",
+                &group,
+                "--topic",
+                &source,
+                "--reset-offsets",
+                "--to-earliest",
+                "--execute",
+            ]);
+        }
+
+        let work = TempDir::new().expect("work dir");
+        let data_dir = work.path().join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let transforms_dir = work.path().join("transforms");
+        fs::create_dir_all(&transforms_dir).expect("transforms dir");
+        fs::write(
+            transforms_dir.join("00_pass.yaml"),
+            "transforms:\n  pass:\n    type: remap\n    inputs:\n      - dfe_source\n    source: \".\"\n",
+        )
+        .expect("write the transform");
+
+        let ops_addr = free_loopback_addr();
+        let brokers = fixture.config.brokers.join(",");
+        let path = work.path().join("config.yaml");
+        // An unready pipeline reads 0, so the stall gate is off.
+        let config = format!(
+            r#"pipeline:
+  name: "pressure-{name}"
+source:
+  brokers: ["{brokers}"]
+  topics: ["{source}"]
+  group_id: "{group}"
+  auto_offset_reset: "smallest"
+sink:
+  brokers: ["{sink_brokers}"]
+  topic: "{sink}"
+transforms:
+  dir: "{transforms}"
+vector:
+  binary: "{vector}"
+  data_dir: "{data}"
+  config_dir: "{vector_config}"
+  version: ""
+  version_check: "disabled"
+metrics:
+  address: "{ops_addr}"
+  vector_metrics_address: "{exporter_addr}"
+  sink_stall_secs: 0
+logging:
+  level: "warn"
+reload:
+  enabled: false
+"#,
+            sink_brokers = sink_brokers.unwrap_or(&brokers),
+            transforms = transforms_dir.display(),
+            vector = vector_bin.display(),
+            data = data_dir.display(),
+            vector_config = work.path().join("cfg").display(),
+            exporter_addr = free_loopback_addr(),
+        );
+        fs::write(&path, config).expect("write config");
+
+        let child = Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
+            .arg("--config")
+            .arg(&path)
+            .arg("--metrics-addr")
+            .arg(&ops_addr)
+            .arg("run")
+            // No phone-home from a test run, and no .env from the checkout.
+            .env("DFE_TRANSFORM_VECTOR_VERSION_CHECK__ENABLED", "false")
+            // Vector gives up on what it can't deliver as soon as it is told to stop.
+            .env("VECTOR_GRACEFUL_SHUTDOWN_LIMIT_SECS", "1")
+            .current_dir(work.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start dfe-transform-vector");
+
+        Self {
+            source,
+            group,
+            admin,
+            ops_addr,
+            child,
+            _work: work,
+        }
+    }
+
+    /// What `/scaling/pressure` serves, `None` until the ops port answers.
+    async fn pressure(&self) -> Option<f64> {
+        if tokio::net::TcpStream::connect(&self.ops_addr)
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        let url = format!("http://{}/scaling/pressure", self.ops_addr);
+        let (status, body) = crate::common::reqwest_lite(&url).await;
+        (status == 200).then(|| body.trim().parse().expect("a number"))
+    }
+
+    /// The group's committed lag on the source.
+    async fn lag(&self) -> i64 {
+        let lag = self.admin.get_consumer_lag(&self.group, &self.source).await;
+        lag.expect("consumer lag")[&0]
+    }
+
+    /// SIGTERM, so the supervisor stops Vector before it exits.
+    async fn stop(mut self) {
+        let pid = self.child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(pid) = pid {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+        let exited = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        if exited.is_err() {
+            let _ = self.child.kill().await;
+        }
+    }
+}
+
+/// A pipeline with records waiting reads above the target of 70. One keeping up
+/// with a steady load, and an idle one, read below it.
+#[tokio::test]
+async fn e2e_scaling_pressure_rises_on_a_backlog_and_not_on_a_load_it_keeps_up_with() {
+    let Some(vector_bin) = vector_binary_path() else {
+        crate::common::require_service_in_ci(
+            "Vector binary",
+            "scripts/fetch-vector.sh found nothing",
+        );
+        return;
+    };
+    let Some(fixture) = KafkaFixture::hermetic("scaling-pressure").await else {
+        crate::common::require_service_in_ci("Docker", "the Kafka container did not start");
+        return;
+    };
+
+    let stuck =
+        Supervised::start(&fixture, vector_bin, "stuck", Some("127.0.0.1:1"), BACKLOG).await;
+    let busy = Supervised::start(&fixture, vector_bin, "busy", None, 0).await;
+    let idle = Supervised::start(&fixture, vector_bin, "idle", None, 0).await;
+
+    let mut producer_config = fixture.config.clone();
+    producer_config.group = format!("{}-producer", busy.group);
+    producer_config.topics = vec![busy.source.clone()];
+    let producer = Arc::new(
+        KafkaTransport::new(&producer_config)
+            .await
+            .expect("producer"),
+    );
+    let topic = busy.source.clone();
+    let producing = CancellationToken::new();
+    let stop_producing = producing.clone();
+    // 200 records every 100 ms, so about 2000 a second.
+    let load = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut sent = 0_i64;
+        while !stop_producing.is_cancelled() {
+            tick.tick().await;
+            let mut burst = tokio::task::JoinSet::new();
+            for n in 0..200 {
+                let (producer, topic) = (Arc::clone(&producer), topic.clone());
+                burst.spawn(async move {
+                    let payload = bytes::Bytes::from(format!(r#"{{"id":"{n}"}}"#));
+                    producer.send(&topic, payload).await.is_ok()
+                });
+            }
+            sent += burst
+                .join_all()
+                .await
+                .into_iter()
+                .map(i64::from)
+                .sum::<i64>();
+        }
+        sent
+    });
+
+    let pipelines = [&stuck, &busy, &idle];
+    let mut highest = [0.0_f64; 3];
+    let mut read = [0_u32; 3];
+    let watched = Instant::now() + WATCH;
+    while Instant::now() < watched {
+        for (i, pipeline) in pipelines.iter().enumerate() {
+            if let Some(pressure) = pipeline.pressure().await {
+                highest[i] = highest[i].max(pressure);
+                read[i] += 1;
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+
+    producing.cancel();
+    let sent = load.await.expect("producer task");
+    let busy_delivered = sent - busy.lag().await;
+    let stuck_lag = stuck.lag().await;
+    let landed = format!(
+        "highest stuck/busy/idle {highest:?} over {read:?} readings, stuck lag {stuck_lag}, \
+         busy sent {sent} and committed {busy_delivered}"
+    );
+    for pipeline in [stuck, busy, idle] {
+        pipeline.stop().await;
+    }
+    assert!(
+        read.iter().all(|&n| n > 0),
+        "a pipeline never answered: {landed}"
+    );
+    assert_eq!(stuck_lag, BACKLOG, "nothing was delivered: {landed}");
+    assert!(busy_delivered > BACKLOG / 2, "the load ran: {landed}");
+    assert!(
+        highest[0] > 70.0,
+        "the backlog is above the target: {landed}"
+    );
+    assert!(
+        highest[1] < 70.0,
+        "keeping up is below the target: {landed}"
+    );
+    assert!(highest[2] < 10.0, "idle reads near 0: {landed}");
 }
