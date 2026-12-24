@@ -430,10 +430,7 @@ pub(super) fn vrl_string(text: &str) -> String {
 /// named in `header_dropped`.
 fn dead_letter_source(sink: &SinkConfig, dlq: &DlqConfig) -> String {
     let cap = dead_letter_payload_cap(sink, dlq);
-    let mut program = format!(
-        "body = {}\noriginal = length(body)\n",
-        encoded_record(sink),
-    );
+    let mut program = format!("body = {}\noriginal = length(body)\n", encoded_record(sink));
     program.push_str(&header_copy_vrl("", &cap.to_string()));
     program.push_str(&format!(
         "head = slice!(body, 0, {cap} - header_bytes)\n\

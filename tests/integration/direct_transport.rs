@@ -516,14 +516,20 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
 
     let landed = format!("delivered {received:?}, dlq {written:?}");
     for (payload, answer) in &answers {
-        assert!(answer.is_ok(), "{payload} was not answered ok: {answer:?}, {landed}");
+        assert!(
+            answer.is_ok(),
+            "{payload} was not answered ok: {answer:?}, {landed}"
+        );
     }
     assert_eq!(
         received.len(),
         3,
         "the good record and the forged ones are delivered: {landed}"
     );
-    assert!(received.iter().any(|r| r.contains(r#""id":"good""#)), "{landed}");
+    assert!(
+        received.iter().any(|r| r.contains(r#""id":"good""#)),
+        "{landed}"
+    );
     for forged in FORGED {
         // Vector's source adds its own fields beside the sender's.
         let sent: serde_json::Value = serde_json::from_str(forged).expect("JSON");
@@ -536,15 +542,27 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
             "{forged} was not delivered: {landed}"
         );
     }
-    assert_eq!(written.len(), 2, "both failures are dead-lettered: {landed}");
+    assert_eq!(
+        written.len(),
+        2,
+        "both failures are dead-lettered: {landed}"
+    );
     let by_reason = |why: &str| {
         written
             .iter()
             .find(|e| e["reason"].as_str().is_some_and(|r| r.contains(why)))
             .unwrap_or_else(|| panic!("no dead letter for {why}: {landed}"))
     };
-    assert_eq!(by_reason("VRL runtime error")["_json"]["id"], "vrl", "{landed}");
-    assert_eq!(by_reason("payload is not JSON")["_raw"], "{oops not json", "{landed}");
+    assert_eq!(
+        by_reason("VRL runtime error")["_json"]["id"],
+        "vrl",
+        "{landed}"
+    );
+    assert_eq!(
+        by_reason("payload is not JSON")["_raw"],
+        "{oops not json",
+        "{landed}"
+    );
 }
 
 /// The dead letters the file DLQ under `dir` holds. With `expect_some` it

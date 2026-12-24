@@ -211,6 +211,11 @@ bridge:
 transforms:
   dir: "${WORK_DIR}/transforms"
 
+# The corpus has a line that isn't JSON, which needs a DLQ the run can write.
+dlq:
+  file:
+    path: "${WORK_DIR}/dlq"
+
 vector:
   binary: "${WORK_DIR}/vector-stand-in.sh"
   data_dir: "${WORK_DIR}/data"

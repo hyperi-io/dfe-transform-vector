@@ -1247,7 +1247,7 @@ impl FailingRun {
             .await
             .expect("vector validate");
 
-        let vector = spawn_assembled(&vector_bin, work.path());
+        let vector = spawn_assembled(vector_bin, work.path());
 
         Some(Self {
             fixture,
@@ -1361,7 +1361,10 @@ impl FailingRun {
                 .unwrap_or_default();
             let total: f64 = body
                 .lines()
-                .filter(|l| l.strip_prefix(metric).is_some_and(|rest| rest.starts_with('{')))
+                .filter(|l| {
+                    l.strip_prefix(metric)
+                        .is_some_and(|rest| rest.starts_with('{'))
+                })
                 .filter(|l| labels.iter().all(|label| l.contains(label)))
                 .filter_map(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
                 .sum();
@@ -1423,12 +1426,18 @@ async fn e2e_a_record_that_fails_its_transform_is_dead_lettered() {
     let sink = as_text(&run.records(&run.sink, 1).await);
     let dead = run.records(&run.dlq, 1).await;
     let dropped = run
-        .counted("vector_component_discarded_events_total", &[r#"intentional="true""#])
+        .counted(
+            "vector_component_discarded_events_total",
+            &[r#"intentional="true""#],
+        )
         .await;
     let undecoded = run
         .counted(
             "vector_component_errors_total",
-            &[r#"component_id="dfe_source""#, r#"error_code="decoder_deserialize""#],
+            &[
+                r#"component_id="dfe_source""#,
+                r#"error_code="decoder_deserialize""#,
+            ],
         )
         .await;
     let landed = format!(
@@ -1443,23 +1452,39 @@ async fn e2e_a_record_that_fails_its_transform_is_dead_lettered() {
     assert!(committed_all, "the offset never reached 4: {landed}");
     assert_eq!(sink.len(), 1, "only the good record is delivered: {landed}");
     assert!(sink[0].contains(r#""n":1"#), "the transform ran: {landed}");
-    assert_eq!(dead.len(), 1, "the failed record is dead-lettered: {landed}");
+    assert_eq!(
+        dead.len(),
+        1,
+        "the failed record is dead-lettered: {landed}"
+    );
     assert_eq!(dropped, 1.0, "the abort is counted: {landed}");
-    assert_eq!(undecoded, 1.0, "the record that isn't JSON is counted: {landed}");
+    assert_eq!(
+        undecoded, 1.0,
+        "the record that isn't JSON is counted: {landed}"
+    );
 
-    let entry: scalo::dlq::DlqEntry =
-        serde_json::from_slice(&dead[0]).expect("scalo's DLQ entry");
+    let entry: scalo::dlq::DlqEntry = serde_json::from_slice(&dead[0]).expect("scalo's DLQ entry");
     assert_eq!(entry.service, "dfe-transform-vector", "{landed}");
-    assert_eq!(entry.destination.as_deref(), Some(source.as_str()), "{landed}");
+    assert_eq!(
+        entry.destination.as_deref(),
+        Some(source.as_str()),
+        "{landed}"
+    );
     assert!(!entry.truncated, "{landed}");
     assert!(entry.reason.contains("VRL runtime error"), "{landed}");
     let payload: serde_json::Value =
         serde_json::from_slice(&entry.payload).expect("the failed record is JSON");
     assert_eq!(payload["id"], "vrl", "{landed}");
     assert_eq!(payload["n"], "x", "untransformed: {landed}");
-    assert!(payload.get("metadata").is_none(), "no Vector annotation: {landed}");
+    assert!(
+        payload.get("metadata").is_none(),
+        "no Vector annotation: {landed}"
+    );
     let wire: serde_json::Value = serde_json::from_slice(&dead[0]).expect("JSON");
-    assert_eq!(wire["_json"]["id"], "vrl", "the record is under _json: {landed}");
+    assert_eq!(
+        wire["_json"]["id"], "vrl",
+        "the record is under _json: {landed}"
+    );
     assert_eq!(wire["_org_id"], "acme", "the header is copied: {landed}");
 }
 
@@ -1473,7 +1498,10 @@ async fn e2e_the_offset_holds_while_the_dead_letter_cannot_be_written() {
     // Nothing listens on port 1, so the write is retried and never lands.
     let brokers = run.restart_with_dlq_brokers("127.0.0.1:1").await;
     run.send(&[r#"{"id":"first","n":"1"}"#.to_string()]).await;
-    assert!(run.commits(1).await, "the pipeline never committed its first record");
+    assert!(
+        run.commits(1).await,
+        "the pipeline never committed its first record"
+    );
 
     run.send(&[
         r#"{"id":"held","n":"x"}"#.to_string(),
@@ -1496,13 +1524,23 @@ async fn e2e_the_offset_holds_while_the_dead_letter_cannot_be_written() {
     let committed = run.committed().await;
     run.stop().await;
 
-    assert!(held_back.is_empty(), "the dead letter was written: {held_back:?}");
+    assert!(
+        held_back.is_empty(),
+        "the dead letter was written: {held_back:?}"
+    );
     assert_eq!(
         highest, 1,
         "committed past a record the DLQ does not hold: sink {delivered:?}, dlq {dead:?}"
     );
-    assert_eq!(delivered.len(), 2, "later records are delivered: {delivered:?}");
-    assert!(released, "the offset stayed at {committed} once the DLQ was back");
+    assert_eq!(
+        delivered.len(),
+        2,
+        "later records are delivered: {delivered:?}"
+    );
+    assert!(
+        released,
+        "the offset stayed at {committed} once the DLQ was back"
+    );
     assert!(!dead.is_empty(), "nothing reached the DLQ");
     assert!(dead.iter().all(|d| d.contains("held")), "{dead:?}");
 }
