@@ -396,7 +396,7 @@ async fn run_transform_service(
     };
     let bridge_task = if bridge::is_enabled(&config) {
         let lent = BridgeRuntime {
-            pool: runtime.worker_pool.clone(),
+            engine: runtime.batch_engine().cloned(),
             pressure: runtime
                 .governor
                 .as_ref()

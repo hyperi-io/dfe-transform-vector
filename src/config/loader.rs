@@ -718,8 +718,6 @@ pub struct BridgeConfig {
     /// Where the supervisor accepts the transformed records back -- Vector's
     /// `vector` sink dials here, and the supervisor's listener binds it.
     pub from_vector: String,
-    /// Records moved per bridge hop. Bounds the batch a retry replays.
-    pub batch_size: usize,
 }
 
 impl Default for BridgeConfig {
@@ -727,7 +725,6 @@ impl Default for BridgeConfig {
         Self {
             to_vector: "127.0.0.1:6100".to_string(),
             from_vector: "127.0.0.1:6101".to_string(),
-            batch_size: 500,
         }
     }
 }
@@ -1004,9 +1001,6 @@ impl ApplyFlatEnv for Config {
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "BRIDGE_FROM_VECTOR") {
             self.bridge.from_vector = v;
-        }
-        if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "BRIDGE_BATCH_SIZE") {
-            self.bridge.batch_size = v;
         }
 
         // Transforms
@@ -1496,11 +1490,6 @@ impl Config {
                 "bridge.to_vector and bridge.from_vector must differ -- they are the \
                  two ends of the loop through Vector, and one address cannot be both"
                     .into(),
-            ));
-        }
-        if self.bridge.batch_size == 0 {
-            return Err(crate::Error::Validation(
-                "bridge.batch_size must be at least 1".into(),
             ));
         }
         Ok(())

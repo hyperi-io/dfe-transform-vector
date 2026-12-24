@@ -119,8 +119,7 @@
       "$ref": "#/$defs/BridgeConfig",
       "default": {
         "to_vector": "127.0.0.1:6100",
-        "from_vector": "127.0.0.1:6101",
-        "batch_size": 500
+        "from_vector": "127.0.0.1:6101"
       }
     },
     "transforms": {
@@ -1091,13 +1090,6 @@
           "description": "Where the supervisor accepts the transformed records back -- Vector's\n`vector` sink dials here, and the supervisor's listener binds it.",
           "type": "string",
           "default": "127.0.0.1:6101"
-        },
-        "batch_size": {
-          "description": "Records moved per bridge hop. Bounds the batch a retry replays.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 500
         }
       }
     },

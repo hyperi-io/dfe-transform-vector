@@ -42,6 +42,8 @@ use scalo::transport::vector_compat::proto::vector::{
     HealthCheckRequest, HealthCheckResponse, PushEventsRequest, PushEventsResponse, ServingStatus,
 };
 use scalo::transport::{TransportReceiver, TransportSender};
+use scalo::worker::BatchEngine;
+use scalo::worker::engine::BatchProcessingConfig;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -75,6 +77,18 @@ async fn wait_for_port(addr: &str) {
     panic!("nothing listening on {addr} within 30s");
 }
 
+/// What the service runtime lends the bridge, moving 10 records a hop.
+fn lent() -> BridgeRuntime {
+    let engine = BatchEngine::new(BatchProcessingConfig {
+        max_chunk_size: 10,
+        ..BatchProcessingConfig::default()
+    });
+    BridgeRuntime {
+        engine: Some(Arc::new(engine)),
+        ..BridgeRuntime::default()
+    }
+}
+
 /// A config on the direct transport, with every address on a free loopback port.
 fn direct_config(work: &TempDir, vector_binary: &str) -> Config {
     let transforms = work.path().join("transforms");
@@ -100,7 +114,6 @@ fn direct_config(work: &TempDir, vector_binary: &str) -> Config {
         bridge: BridgeConfig {
             to_vector: format!("127.0.0.1:{}", free_port()),
             from_vector: format!("127.0.0.1:{}", free_port()),
-            batch_size: 10,
         },
         transforms: TransformConfig {
             dir: Some(transforms.to_string_lossy().into_owned()),
@@ -154,9 +167,7 @@ async fn a_record_pushed_at_the_listener_comes_out_the_sink_transformed() {
     let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
 
     // The bridge binds both listeners. Vector binds the middle one.
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge");
     let stop = CancellationToken::new();
     let bridge_task =
         tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
@@ -220,9 +231,7 @@ async fn the_bridge_binds_both_loopback_legs() {
     let mut config = direct_config(&work, "/nonexistent/vector");
     config.sink.endpoint = "http://127.0.0.1:1".into();
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
 
@@ -250,9 +259,7 @@ async fn only_the_direct_end_binds_a_leg() {
         .expect("a bus source with a direct sink is a legitimate stage");
 
     let listen = config.source.listen.clone();
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
 
@@ -357,7 +364,7 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
             .expect("file DLQ");
         let runtime = BridgeRuntime {
             dlq: Some(Arc::new(dlq)),
-            ..BridgeRuntime::default()
+            ..lent()
         };
         let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
         let stop = CancellationToken::new();
@@ -472,7 +479,7 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
         .expect("file DLQ");
     let runtime = BridgeRuntime {
         dlq: Some(Arc::new(dlq)),
-        ..BridgeRuntime::default()
+        ..lent()
     };
     let bridge = Bridge::build(&config, runtime).await.expect("bridge");
     let stop = CancellationToken::new();
@@ -635,9 +642,7 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
     let pushes = stand_in_vector(&config.bridge.to_vector, tonic::Code::Ok).await;
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.source.listen).await;
@@ -676,9 +681,7 @@ async fn a_push_is_not_answered_ok_before_vector_takes_it() {
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.source.listen).await;
@@ -719,7 +722,7 @@ fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
                 ("ENVIRONMENT", None),
                 ("ENV", None),
             ],
-            || runtime.block_on(Bridge::build(&config, BridgeRuntime::default())),
+            || runtime.block_on(Bridge::build(&config, lent())),
         );
         match built {
             Ok(bridge) => {
@@ -737,6 +740,93 @@ fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
     }
 }
 
+/// The runtime builds no engine without a worker pool, and the bridge builds
+/// none of its own.
+#[tokio::test]
+async fn a_start_with_no_batch_engine_is_refused() {
+    let work = TempDir::new().expect("work dir");
+    let config = direct_config(&work, "/nonexistent/vector");
+    let Err(e) = Bridge::build(&config, BridgeRuntime::default()).await else {
+        panic!("built a bridge with nothing to run it");
+    };
+    assert!(e.to_string().contains("worker_pool"), "{e}");
+}
+
+/// The binary lends the bridge the runtime's engine, so `batch_processing`
+/// sizes its hops and the engine's series are served.
+#[tokio::test]
+async fn the_binary_runs_the_bridge_on_the_runtime_engine() {
+    let Some(vector_binary) = common::vector_binary_path() else {
+        common::require_service_in_ci("Vector binary", "scripts/fetch-vector.sh found nothing");
+        eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
+        return;
+    };
+    let work = TempDir::new().expect("work dir");
+    std::fs::create_dir_all(work.path().join("data")).expect("data dir");
+    let config = direct_config(&work, &vector_binary.to_string_lossy());
+    let file = format!(
+        r#"source:
+  transport: direct
+  listen: {listen}
+sink:
+  transport: direct
+  endpoint: http://127.0.0.1:{loader_port}
+  topic: orders_load
+bridge:
+  to_vector: {to_vector}
+  from_vector: {from_vector}
+batch_processing:
+  max_chunk_size: 7
+transforms:
+  dir: {transforms}
+vector:
+  binary: {binary}
+  data_dir: {data}
+  config_dir: {config_dir}
+  api_address: ""
+  version_check: disabled
+metrics:
+  vector_metrics_address: {exporter}
+reload:
+  enabled: false
+"#,
+        listen = config.source.listen,
+        loader_port = free_port(),
+        to_vector = config.bridge.to_vector,
+        from_vector = config.bridge.from_vector,
+        transforms = config.transforms.dir.as_deref().expect("transforms dir"),
+        binary = config.vector.binary,
+        data = config.vector.data_dir,
+        config_dir = config.vector.config_dir,
+        exporter = config.metrics.vector_metrics_address,
+    );
+    let path = work.path().join("config.yaml");
+    std::fs::write(&path, file).expect("write config");
+    let ops = format!("127.0.0.1:{}", free_port());
+    let _app = tokio::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
+        .arg("--config")
+        .arg(&path)
+        .arg("--metrics-addr")
+        .arg(&ops)
+        .arg("run")
+        .env("DFE_TRANSFORM_VECTOR_VERSION_CHECK__ENABLED", "false")
+        .env("VECTOR_GRACEFUL_SHUTDOWN_LIMIT_SECS", "1")
+        .current_dir(work.path())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start dfe-transform-vector");
+
+    wait_for_port(&ops).await;
+    let (_, body) = common::reqwest_lite(&format!("http://{ops}/metrics")).await;
+    assert!(
+        body.lines().any(|line| !line.starts_with('#')
+            && line.contains("batch_engine_max_chunk_size")
+            && line.ends_with(" 7")),
+        "no batch_engine_max_chunk_size 7 in:\n{body}"
+    );
+}
+
 /// Armed from the moment it binds, not from when the pipeline first runs: a
 /// push that lands between the two is held too, where an unarmed listener
 /// would answer it at enqueue with nothing yet reading its queue.
@@ -748,9 +838,7 @@ async fn a_push_before_the_bridge_runs_is_held_too() {
     config.sink.topic = "orders_load".into();
 
     // Bound, and deliberately never run.
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
 
     let pusher = pusher_with_timeout(&config.source.listen, 3_000).await;
     let result = pusher
@@ -774,9 +862,7 @@ async fn shutdown_answers_a_held_push_rather_than_dropping_it() {
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.source.listen).await;
@@ -818,9 +904,7 @@ async fn vectors_push_is_not_answered_ok_before_the_next_stage_takes_it() {
     config.source.topics = vec!["orders_land".into()];
     config.sink.endpoint = format!("http://127.0.0.1:{}", free_port());
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.bridge.from_vector).await;
@@ -870,9 +954,7 @@ async fn the_outbound_leg_gives_a_hung_next_stage_up_inside_the_hold() {
         .expect("stand-in loader listener");
     config.sink.endpoint = format!("http://127.0.0.1:{loader_port}");
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.bridge.from_vector).await;
@@ -941,9 +1023,7 @@ async fn the_intake_holds_a_push_for_the_outer_hold() {
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
 
-    let bridge = Bridge::build(&config, BridgeRuntime::default())
-        .await
-        .expect("bridge binds");
+    let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
     wait_for_port(&config.source.listen).await;
@@ -1006,7 +1086,7 @@ async fn pressure_sheds_the_intake_but_never_the_return_leg() {
 
     let runtime = BridgeRuntime {
         pressure: Some(pinned_pressure()),
-        ..BridgeRuntime::default()
+        ..lent()
     };
     let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
     let stop = CancellationToken::new();
@@ -1076,7 +1156,7 @@ async fn both_listeners_lease_what_they_hold_on_the_memory_guard() {
     ));
     let runtime = BridgeRuntime {
         memory_guard: Some(Arc::clone(&guard)),
-        ..BridgeRuntime::default()
+        ..lent()
     };
     let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
     let stop = CancellationToken::new();

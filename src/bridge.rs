@@ -98,8 +98,8 @@ use scalo::transport::{
     AcknowledgementsConfig, Record, SendResult, SinkConfirmation, TransportError, TransportSender,
     WorkBatch,
 };
-use scalo::worker::engine::{BatchProcessingConfig, BlockPieces, Refusals};
-use scalo::worker::{AdaptiveWorkerPool, BatchEngine, EngineError};
+use scalo::worker::engine::{BlockPieces, Refusals};
+use scalo::worker::{BatchEngine, EngineError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -158,8 +158,9 @@ pub const VECTOR_EVENT_LEVELS: u32 = 98;
 /// What the service runtime lends the bridge.
 #[derive(Clone, Default)]
 pub struct BridgeRuntime {
-    /// The runtime's worker pool, reused rather than building a second one.
-    pub pool: Option<Arc<AdaptiveWorkerPool>>,
+    /// The runtime's batch engine, which runs both legs. The runtime has none
+    /// without a worker pool, and [`Bridge::build`] then fails.
+    pub engine: Option<Arc<BatchEngine>>,
     /// Pressure the intake listener sheds pushes on while it holds intake.
     pub pressure: Option<Arc<UnifiedPressure>>,
     /// The guard both listeners lease held bytes on, which also sizes their
@@ -205,8 +206,9 @@ struct Outbound {
 pub struct Bridge {
     inbound: Option<Inbound>,
     outbound: Option<Outbound>,
-    /// Runs both legs. Its `max_chunk_size` is the records moved per hop.
-    engine: BatchEngine,
+    /// Runs both legs. `batch_processing.max_chunk_size` is the records moved
+    /// per hop.
+    engine: Arc<BatchEngine>,
 }
 
 impl Bridge {
@@ -214,8 +216,19 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// Fails when an address cannot be bound or an endpoint URI is unusable.
+    /// Fails when `runtime` lends no batch engine, an address cannot be bound
+    /// or an endpoint URI is unusable.
     pub async fn build(config: &Config, runtime: BridgeRuntime) -> Result<Self> {
+        let engine = runtime.engine.ok_or_else(|| {
+            Error::Config(
+                "the direct transport needs the runtime's batch engine, which a start without a \
+                 worker pool doesn't have -- check the worker_pool section"
+                    .into(),
+            )
+        })?;
+        if let Some(dlq) = runtime.dlq {
+            engine.set_dlq(dlq);
+        }
         let bridge = &config.bridge;
         let acknowledgements = config.source.acknowledgements;
 
@@ -293,19 +306,6 @@ impl Bridge {
             })
         } else {
             None
-        };
-
-        let engine_config = BatchProcessingConfig {
-            max_chunk_size: bridge.batch_size,
-            ..BatchProcessingConfig::default()
-        };
-        let engine = match runtime.pool {
-            Some(pool) => BatchEngine::with_pool(pool, engine_config),
-            None => BatchEngine::new(engine_config),
-        };
-        let engine = match runtime.dlq {
-            Some(dlq) => engine.with_dlq(dlq),
-            None => engine,
         };
 
         Ok(Self {
@@ -934,9 +934,12 @@ mod tests {
         config.sink.transport = crate::config::Transport::Direct;
         config.sink.endpoint = "http://127.0.0.1:1".into();
         config.bridge.from_vector = "127.0.0.1:0".into();
-        let bridge = Bridge::build(&config, BridgeRuntime::default())
-            .await
-            .expect("bridge binds");
+        let engine = BatchEngine::new(scalo::worker::engine::BatchProcessingConfig::default());
+        let runtime = BridgeRuntime {
+            engine: Some(Arc::new(engine)),
+            ..BridgeRuntime::default()
+        };
+        let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
 
         // One thread, so every task the bridge spawns records here.
         let recorder = metrics_util::debugging::DebuggingRecorder::new();

@@ -95,9 +95,10 @@ pub fn contract() -> DeploymentContract {
             // the direct transport only.
             "bridge": {
                 "to_vector": "127.0.0.1:6100",
-                "from_vector": "127.0.0.1:6101",
-                "batch_size": 500
+                "from_vector": "127.0.0.1:6101"
             },
+            // Records moved per bridge hop, which bounds the batch a retry replays.
+            "batch_processing": { "max_chunk_size": 500 },
             "transforms": {
                 "dir": "/etc/dfe-transform-vector/transforms"
             },

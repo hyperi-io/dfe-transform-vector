@@ -1693,7 +1693,6 @@ fn config_with_all_fields_populated_validates() {
         bridge: BridgeConfig {
             to_vector: "127.0.0.1:16100".into(),
             from_vector: "127.0.0.1:16101".into(),
-            batch_size: 250,
         },
         transforms: TransformConfig {
             dir: Some("/etc/dfe-transform-vector/transforms".into()),
