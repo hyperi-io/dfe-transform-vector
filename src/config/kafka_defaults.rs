@@ -10,10 +10,11 @@
 //!
 //! Attempts to load profiles from `$DFE_CONFIG_DIR/shared/librdkafka.yaml`.
 //! Falls back to `scalo::kafka_config` coded-in constants if the
-//! file is not present or cannot be parsed.
+//! file is not present. A file that is there and cannot be read or parsed
+//! stops startup, through [`check_central_file`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use scalo::kafka_config;
@@ -28,30 +29,36 @@ struct CentralProfiles {
 }
 
 /// Cached central profiles -- loaded once at first access.
-static CENTRAL_PROFILES: OnceLock<Option<CentralProfiles>> = OnceLock::new();
+static CENTRAL_PROFILES: OnceLock<Result<Option<CentralProfiles>, String>> = OnceLock::new();
 
-/// Resolve the path to the central librdkafka config file.
-fn central_config_path() -> Option<PathBuf> {
-    std::env::var("DFE_CONFIG_DIR")
-        .ok()
+/// The central librdkafka config file under `dir`. An empty `dir` is unset.
+fn central_config_path(dir: Option<String>) -> Option<PathBuf> {
+    dir.filter(|dir| !dir.is_empty())
         .map(|dir| PathBuf::from(dir).join("shared").join("librdkafka.yaml"))
 }
 
 /// Load and parse the central librdkafka.yaml file.
-fn load_central_profiles() -> Option<CentralProfiles> {
-    let path = central_config_path()?;
-
-    if !path.exists() {
-        debug!(path = %path.display(), "Central librdkafka config not found, using scalo defaults");
-        return None;
-    }
-    let raw: serde_json::Value = match scalo::yaml::from_path(&path, scalo::yaml::Profile::Config) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "Failed to read central librdkafka config, using scalo defaults");
-            return None;
-        }
+fn load_central_profiles() -> Result<Option<CentralProfiles>, String> {
+    let Some(path) = central_config_path(std::env::var("DFE_CONFIG_DIR").ok()) else {
+        return Ok(None);
     };
+    load_profiles(&path)
+}
+
+/// The profiles in `path`, or `None` when there is no file there.
+fn load_profiles(path: &Path) -> Result<Option<CentralProfiles>, String> {
+    let fail = |reason: String| format!("{}: {reason}", path.display());
+    if !path.try_exists().map_err(|e| fail(e.to_string()))? {
+        debug!(path = %path.display(), "Central librdkafka config not found, using scalo defaults");
+        return Ok(None);
+    }
+    let raw: serde_json::Value = scalo::yaml::from_path(path, scalo::yaml::Profile::Config)
+        .map_err(|e| fail(e.to_string()))?;
+    if !raw.is_null() && !raw.is_object() {
+        return Err(fail(
+            "not a mapping of consumer and producer profiles".into(),
+        ));
+    }
 
     let mut profiles = CentralProfiles::default();
 
@@ -84,7 +91,7 @@ fn load_central_profiles() -> Option<CentralProfiles> {
         "Loaded central librdkafka profiles"
     );
 
-    Some(profiles)
+    Ok(Some(profiles))
 }
 
 /// Parse a YAML mapping of string key-value pairs into a HashMap.
@@ -106,7 +113,23 @@ fn parse_profile_map(
 
 /// Get the cached central profiles, loading on first access.
 fn get_central() -> Option<&'static CentralProfiles> {
-    CENTRAL_PROFILES.get_or_init(load_central_profiles).as_ref()
+    CENTRAL_PROFILES
+        .get_or_init(load_central_profiles)
+        .as_ref()
+        .ok()?
+        .as_ref()
+}
+
+/// Refuse a central librdkafka file that is there and cannot be used.
+///
+/// # Errors
+///
+/// Returns the file's path and why it could not be read or parsed.
+pub fn check_central_file() -> Result<(), String> {
+    match CENTRAL_PROFILES.get_or_init(load_central_profiles) {
+        Ok(_) => Ok(()),
+        Err(reason) => Err(reason.clone()),
+    }
 }
 
 /// Convert a scalo const profile to a HashMap.

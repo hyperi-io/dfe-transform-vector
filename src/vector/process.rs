@@ -352,7 +352,9 @@ pub async fn run_lifecycle(
                     .actor("system")
                     .detail("graceful shutdown initiated")
                     .emit();
-                let _ = send_signal(&child, Signal::SIGTERM);
+                if let Err(e) = send_signal(&child, Signal::SIGTERM) {
+                    warn!(error = %e, "failed to send SIGTERM to Vector");
+                }
 
                 // Wait for child to exit with timeout
                 let timeout = Duration::from_secs(55);

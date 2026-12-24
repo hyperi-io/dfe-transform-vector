@@ -409,6 +409,33 @@ fn config_validation_catches_offset_store_in_the_shared_profile() {
     );
 }
 
+/// A central librdkafka file that is there and won't parse stops startup, and an
+/// absent one or an empty `DFE_CONFIG_DIR` leaves the built-in profiles.
+#[test]
+fn config_validation_refuses_an_unreadable_shared_profile() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("shared")).unwrap();
+    fs::write(dir.path().join("shared/librdkafka.yaml"), "consumer: [").unwrap();
+
+    let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        full_config(None).validate()
+    });
+    let err = validated.expect_err("a shared profile that won't parse");
+    assert!(
+        err.to_string().contains("librdkafka.yaml"),
+        "refused for the wrong reason: {err}"
+    );
+}
+
+#[test]
+fn config_validation_passes_with_no_shared_profile() {
+    let dir = TempDir::new().unwrap();
+    for set in [dir.path().to_str(), Some("")] {
+        with_vars(&[("DFE_CONFIG_DIR", set)], || full_config(None).validate())
+            .unwrap_or_else(|e| panic!("DFE_CONFIG_DIR={set:?}: {e}"));
+    }
+}
+
 /// Each bridge leg takes unauthenticated pushes, so only loopback may bind it,
 /// and only on a direct end of the pipeline.
 #[test]
