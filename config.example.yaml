@@ -124,7 +124,8 @@ dfe_source: "my_source"
 # bridge:
 #   to_vector: "127.0.0.1:6100"        # Vector's own `vector` source binds here
 #   from_vector: "127.0.0.1:6101"      # the supervisor's listener binds here
-#   batch_size: 500                    # records moved per hop
+# batch_processing:
+#   max_chunk_size: 500                # records moved per hop, 10000 when unset
 
 # -----------------------------------------------------------------------------
 # Transform files (user-supplied Vector transform YAML)
