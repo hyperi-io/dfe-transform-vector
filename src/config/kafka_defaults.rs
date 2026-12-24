@@ -274,6 +274,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_config_dir_names_no_central_file() {
+        assert_eq!(central_config_path(Some(String::new())), None);
+        assert_eq!(central_config_path(None), None);
+        assert_eq!(
+            central_config_path(Some("/etc/dfe".into())),
+            Some(PathBuf::from("/etc/dfe/shared/librdkafka.yaml"))
+        );
+    }
+
+    #[test]
     fn fallback_consumer_production() {
         // No DFE_CONFIG_DIR set -- should return scalo constants
         let profile = consumer_profile("production");
