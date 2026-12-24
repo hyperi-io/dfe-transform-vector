@@ -107,9 +107,9 @@ flowchart TB
 2. The intake hands the records to Vector's `vector` source on `bridge.to_vector`, over loopback.
 3. Vector runs the transforms, and its `vector` sink dials the return listener on `bridge.from_vector`.
 4. The return listener pushes the records to `sink.endpoint`, or sends one over the next stage's size ceiling to the DLQ.
+5. The intake answers its sender once the next hop has the records.
 
 With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One a transform errors on comes back from Vector's sink wrapped under a key the supervisor makes at start, so no sender can write one, and the return listener sends it to the DLQ.
-5. The intake answers its sender once the next hop has the records.
 
 ## Interfaces
 

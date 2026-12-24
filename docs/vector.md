@@ -115,7 +115,14 @@ Metric names are bare unless `metrics.namespace` is set, and `dfe-transform-vect
 
 The scrape reads Vector's exporter on scalo's metrics interval and re-registers every sample. A failed scrape is not fatal: it counts `transform_vector_scrape_failures_total`, warns at most once every five minutes, and leaves readiness as it was. A response over 4 MiB is a failed scrape, not a partial merge. A counter is set with `absolute` and carried across Vector restarts: a total that falls is a restarted Vector, and the old count becomes a base. A histogram arrives pre-aggregated, so each `_bucket` registers as a counter with its `le` label. A gauge Vector stops reporting is zeroed after `metrics.vector_metrics_expiry_ticks` scrapes, a counter is forgotten after 240, and at most 50,000 series merge.
 
-dfe-infra's values set a CPU target and, on its single, scale and mesh profiles, add a pressure trigger through `keda.extraTriggers`. The `scaling_pressure` this app publishes stays 0 when Vector runs, since nothing feeds it a component or a memory reading, and `spawn_circuit_gate_task` pins it to 0 when Vector is down.
+dfe-infra's values set a CPU target and, on its single, scale and mesh profiles, add a pressure trigger through `keda.extraTriggers`. The supervisor feeds `scaling_pressure`, on a scale of 0 to 100, from each scrape of Vector's exporter:
+
+- `kafka_lag`, on bus alone, is `vector_kafka_consumer_lag` on `dfe_source` summed over this pod's partitions, less one `source.commit_interval_ms` of intake. 100,000 records waiting reads 100, and the first scrape feeds none.
+- `buffer_depth` is how full the `dfe_sink` buffer is. A full one adds 30 on bus and reads 100 on direct.
+- Pod memory at `scaling.memory_gate_threshold` of its limit reads 100.
+- A Vector that is down or a stalled sink reads 0.
+
+CPU is not part of it, so a pod that is compiling VRL with nothing waiting reads near 0.
 
 ## Related
 
