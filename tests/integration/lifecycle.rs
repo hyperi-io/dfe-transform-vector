@@ -16,6 +16,7 @@
 //! serves `/metrics`, `/livez` and `/readyz`.
 
 use scalo::metrics::MetricsManager;
+use tokio_util::sync::CancellationToken;
 
 use dfe_transform_vector::health::register_readiness;
 use dfe_transform_vector::metrics::WrapperMetrics;
@@ -203,7 +204,8 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
     });
 
     let metrics = WrapperMetrics::register(metrics_manager(), "settle-test");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
     let lc = lifecycle.clone();
     let dir = work.path().to_path_buf();
     let task = tokio::spawn(async move {
@@ -216,7 +218,7 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
             Arc::new(Mutex::new(None)),
             metrics.crashes_total.clone(),
             metrics.restarts_total.clone(),
-            shutdown_rx,
+            stop,
         )
         .await;
     });
@@ -243,7 +245,7 @@ async fn a_subprocess_that_exits_immediately_never_reports_running() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = shutdown_tx.send(true);
+    shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     watcher.abort();
 
@@ -280,7 +282,8 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
 
     let lifecycle = Lifecycle::new();
     let metrics = WrapperMetrics::register(metrics_manager(), "backoff-shutdown-test");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
     let lc = lifecycle.clone();
     let dir = work.path().to_path_buf();
     let task = tokio::spawn(async move {
@@ -293,7 +296,7 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
             Arc::new(Mutex::new(None)),
             metrics.crashes_total.clone(),
             metrics.restarts_total.clone(),
-            shutdown_rx,
+            stop,
         )
         .await
     });
@@ -304,7 +307,7 @@ async fn a_shutdown_during_the_crash_backoff_is_not_held_by_it() {
         .expect("the instant-exit binary must crash")
         .expect("lifecycle sender alive");
 
-    let _ = shutdown_tx.send(true);
+    shutdown.cancel();
     let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
     assert!(
         matches!(ended, Ok(Ok(Ok(())))),

@@ -25,6 +25,7 @@ use scalo::backoff::Backoff;
 use scalo::logger::security::{SecurityEvent, SecurityOutcome};
 use scalo::logger::{log_debounced, log_state_change};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 /// Log spam protection: only log crash events at most once per 10 seconds.
@@ -86,13 +87,10 @@ pub fn vector_command(binary: &str) -> Command {
 
 /// Sleep for `wait`, cut short by a shutdown request, which the caller's next
 /// shutdown check then sees.
-async fn sleep_unless_shutdown(wait: Duration, shutdown: &mut tokio::sync::watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
+async fn sleep_unless_shutdown(wait: Duration, shutdown: &CancellationToken) {
     tokio::select! {
         () = tokio::time::sleep(wait) => {}
-        _ = shutdown.changed() => {}
+        () = shutdown.cancelled() => {}
     }
 }
 
@@ -252,7 +250,7 @@ pub async fn run_lifecycle(
     vector_pid: Arc<Mutex<Option<u32>>>,
     crashes_total: Counter,
     restarts_total: Counter,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) -> Result<()> {
     // Consecutive failures: the index into the backoff schedule.
     let mut failures: u32 = 0;
@@ -263,7 +261,7 @@ pub async fn run_lifecycle(
 
     loop {
         // Check for shutdown before (re)starting
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             lifecycle.set(State::ShuttingDown);
             info!("shutdown requested, not restarting Vector");
             return Ok(());
@@ -283,7 +281,7 @@ pub async fn run_lifecycle(
                 lifecycle.set(State::Crashed);
                 crashes_total.increment(1);
                 failures = failures.saturating_add(1);
-                sleep_unless_shutdown(backoff.delay(failures), &mut shutdown).await;
+                sleep_unless_shutdown(backoff.delay(failures), &shutdown).await;
                 crash_count += 1;
                 continue;
             }
@@ -339,12 +337,12 @@ pub async fn run_lifecycle(
                         crashes_total.increment(1);
                         crash_count += 1;
                         failures = failures.saturating_add(1);
-                        sleep_unless_shutdown(backoff.delay(failures), &mut shutdown).await;
+                        sleep_unless_shutdown(backoff.delay(failures), &shutdown).await;
                         continue;
                     }
                 }
             }
-            _ = shutdown.changed() => {
+            () = shutdown.cancelled() => {
                 // Shutdown requested -- forward SIGTERM to Vector
                 *vector_pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 lifecycle.set(State::ShuttingDown);
@@ -409,7 +407,7 @@ pub async fn run_lifecycle(
             backoff_secs = wait.as_secs_f64(),
             crash_count, "restarting Vector after backoff"
         );
-        sleep_unless_shutdown(wait, &mut shutdown).await;
+        sleep_unless_shutdown(wait, &shutdown).await;
     }
 }
 
