@@ -135,7 +135,7 @@ async fn a_reload_while_the_subprocess_is_dead_never_reports_ready() {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use dfe_transform_vector::config::reload::{ReloadTrigger, run_reload_loop};
+    use dfe_transform_vector::config::reload::{config_watch, run_reload_loop};
     use dfe_transform_vector::metrics::WrapperMetrics;
     use dfe_transform_vector::vector::Lifecycle;
     use dfe_transform_vector::vector::lifecycle::State;
@@ -209,27 +209,21 @@ vector:
 
     let config_dir = dir.path().join("vector-config");
     let metrics = Arc::new(WrapperMetrics::register(metrics_manager(), "reload-test"));
-    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let loop_config_dir = config_dir.clone();
-    let loop_lifecycle = lifecycle.clone();
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let loop_config_path = config_path.to_string_lossy().into_owned();
-    let task = tokio::spawn(async move {
-        run_reload_loop(
-            starting,
-            Some(loop_config_path),
-            loop_config_dir,
-            loop_lifecycle,
-            metrics,
-            vector_pid,
-            reload_rx,
-            shutdown_rx,
-        )
-        .await;
-    });
+    let watch = config_watch(&starting, Some(&loop_config_path));
+    let task = tokio::spawn(run_reload_loop(
+        starting,
+        Some(loop_config_path),
+        config_dir.clone(),
+        lifecycle.clone(),
+        metrics,
+        vector_pid,
+        watch,
+        shutdown.clone(),
+    ));
 
-    reload_tx.send(ReloadTrigger::Manual).await.unwrap();
+    hangup();
 
     // The assembled config dir appearing proves the reload body ran rather than
     // bailing out at classification. Poll to a deadline instead of sizing a
@@ -245,7 +239,7 @@ vector:
     // Let the loop finish the reload past the SIGHUP branch.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let _ = shutdown_tx.send(true);
+    shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     watcher.abort();
 
@@ -324,9 +318,16 @@ fn assembled_parse(config_dir: &std::path::Path) -> String {
 struct ReloadRig {
     config_dir: std::path::PathBuf,
     stand_in: Option<std::process::Child>,
-    reload_tx: tokio::sync::mpsc::Sender<dfe_transform_vector::config::reload::ReloadTrigger>,
-    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    shutdown: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// SIGHUP this process, the manual reload an operator sends. nextest runs each
+/// test in its own process, so no other rig takes it.
+fn hangup() {
+    use nix::sys::signal::{Signal, kill};
+
+    kill(nix::unistd::Pid::this(), Signal::SIGHUP).expect("send SIGHUP");
 }
 
 impl ReloadRig {
@@ -360,7 +361,7 @@ impl ReloadRig {
     ) -> Self {
         use std::sync::{Arc, Mutex};
 
-        use dfe_transform_vector::config::reload::run_reload_loop;
+        use dfe_transform_vector::config::reload::{config_watch, run_reload_loop};
         use dfe_transform_vector::metrics::WrapperMetrics;
         use dfe_transform_vector::vector::Lifecycle;
         use dfe_transform_vector::vector::lifecycle::State;
@@ -371,29 +372,29 @@ impl ReloadRig {
             crate::common::metrics_fixture::metrics_manager(),
             "reload-rig",
         ));
-        let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let config_path = config_path.to_string_lossy().into_owned();
+        let watch = config_watch(&starting, Some(&config_path));
         let task = tokio::spawn(run_reload_loop(
             starting,
-            Some(config_path.to_string_lossy().into_owned()),
+            Some(config_path),
             config_dir.clone(),
             lifecycle,
             metrics,
             Arc::new(Mutex::new(Some(pid))),
-            reload_rx,
-            shutdown_rx,
+            watch,
+            shutdown.clone(),
         ));
         Self {
             config_dir,
             stand_in,
-            reload_tx,
-            shutdown_tx,
+            shutdown,
             task,
         }
     }
 
     async fn finish(self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown.cancel();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.task).await;
         if let Some(mut stand_in) = self.stand_in {
             let _ = stand_in.kill();
@@ -681,10 +682,7 @@ async fn a_slow_config_read_does_not_hold_the_runtime() {
     });
 
     let rig = ReloadRig::start(starting, &fifo, dir.path().join("vector-config"));
-    rig.reload_tx
-        .send(dfe_transform_vector::config::reload::ReloadTrigger::Manual)
-        .await
-        .unwrap();
+    hangup();
 
     // While the reload waits on the FIFO, count heartbeats from another
     // thread, then hand it the config so the read completes either way.
@@ -757,10 +755,7 @@ async fn a_reload_vector_refuses_is_reported_and_the_running_config_put_back() {
     let mut starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
     let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config"));
-    rig.reload_tx
-        .send(dfe_transform_vector::config::reload::ReloadTrigger::Manual)
-        .await
-        .unwrap();
+    hangup();
 
     let refused = eventually(Duration::from_secs(10), || reloads_counted("error") >= 1.0).await;
     let config_dir = rig.config_dir.clone();
@@ -834,10 +829,7 @@ async fn a_change_is_validated_away_from_the_directory_vector_reads() {
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
     let rig = ReloadRig::start(starting, &config_path, config_dir.clone());
     let validations_before = validation_failures_counted();
-    rig.reload_tx
-        .send(dfe_transform_vector::config::reload::ReloadTrigger::Manual)
-        .await
-        .unwrap();
+    hangup();
 
     let refused = eventually(Duration::from_secs(10), || {
         validation_failures_counted() > validations_before
@@ -982,10 +974,7 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
     );
 
     // A change Vector can apply, swapped in under it.
-    rig.reload_tx
-        .send(dfe_transform_vector::config::reload::ReloadTrigger::Manual)
-        .await
-        .unwrap();
+    hangup();
     let applied = eventually(Duration::from_secs(30), || {
         reloads_counted("success") >= 1.0
     })
@@ -994,10 +983,7 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
 
     // Then one the assembler refuses.
     point_at(&refused_dir);
-    rig.reload_tx
-        .send(dfe_transform_vector::config::reload::ReloadTrigger::Manual)
-        .await
-        .unwrap();
+    hangup();
     let refused = eventually(Duration::from_secs(30), || reloads_counted("error") >= 1.0).await;
     let succeeded = reloads_counted("success");
     let still_running = matches!(vector.try_wait(), Ok(None));

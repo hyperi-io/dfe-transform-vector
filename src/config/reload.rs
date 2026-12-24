@@ -1,6 +1,6 @@
 // Project:   dfe-transform-vector
 // File:      src/config/reload.rs
-// Purpose:   Hot-reload: poll-based file watcher, change classification, reload workflow
+// Purpose:   Hot-reload: what is watched, change classification, reload workflow
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -8,12 +8,11 @@
 
 //! Hot-reload support for transform config changes.
 //!
-//! Polls the main config file and every transform file at a configurable
-//! interval.
-//! When changes are detected, classifies them as safe (transforms only)
-//! or unsafe (source/sink changes), then triggers the appropriate reload.
+//! scalo's [`ConfigWatch`] polls the main config file and every transform file,
+//! and takes SIGHUP. A change is classified as safe (transforms only) or unsafe
+//! (source/sink changes), then triggers the appropriate reload.
 //!
-//! Uses polling instead of inotify because S3-backed mounts (s3fs, goofys,
+//! It polls rather than using inotify because S3-backed mounts (s3fs, goofys,
 //! Mountpoint for S3) do not generate filesystem notification events.
 //!
 //! A change is assembled and validated beside the directory Vector reads, and
@@ -24,15 +23,14 @@
 //! outcome is read from Vector's own reload counters, and a refused reload
 //! swaps back the directory Vector is running.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use nix::sys::signal::Signal;
+use scalo::config::watch::{ConfigTrigger, ConfigWatch, WatchSource};
 use scalo::logger::security;
-use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::loader::{Config, TransformConfig};
@@ -82,80 +80,35 @@ pub fn classify_change(old: &Config, new: &Config) -> ChangeKind {
     }
 }
 
-/// Snapshot of file modification times for change detection.
-#[derive(Debug, Clone)]
-struct FileSnapshot {
-    mtimes: HashMap<PathBuf, SystemTime>,
-}
-
-impl FileSnapshot {
-    /// Take a snapshot of modification times for the main config files and
-    /// every transform file.
-    fn capture(transforms: &TransformConfig, main: &[PathBuf]) -> Self {
-        let mut mtimes = HashMap::new();
-
-        for path in main {
-            if let Ok(mtime) = path.metadata().and_then(|meta| meta.modified()) {
-                mtimes.insert(path.clone(), mtime);
-            }
-        }
-
-        // Snapshot transform files
-        if let Some(dir) = &transforms.dir {
-            let dir_path = Path::new(dir);
-            if dir_path.is_dir()
-                && let Ok(entries) = std::fs::read_dir(dir_path)
-            {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|e| e == "yaml" || e == "yml")
-                        && let Ok(meta) = path.metadata()
-                        && let Ok(mtime) = meta.modified()
-                    {
-                        mtimes.insert(path, mtime);
-                    }
-                }
-            }
-        }
-
-        if let Some(files) = &transforms.files {
-            for file in files {
-                let path = PathBuf::from(file);
-                if let Ok(meta) = path.metadata()
-                    && let Ok(mtime) = meta.modified()
-                {
-                    mtimes.insert(path, mtime);
-                }
-            }
-        }
-
-        Self { mtimes }
+/// What starts a reload: an edit to the main config file or a transform file,
+/// or SIGHUP. With `reload.enabled` false no file is watched, and SIGHUP is
+/// still taken so that it doesn't end the process.
+///
+/// # Panics
+///
+/// Outside a tokio runtime, or when no SIGHUP handler can be registered.
+#[must_use]
+pub fn config_watch(config: &Config, config_path: Option<&str>) -> ConfigWatch {
+    if !config.reload.enabled {
+        return ConfigWatch::new(None, Duration::ZERO).with_sighup(true);
     }
-
-    /// Check if any files have changed since this snapshot.
-    fn has_changed(&self, other: &FileSnapshot) -> bool {
-        self.mtimes != other.mtimes
-    }
+    // Without `--config`, `Config::load` reads the working directory's `settings.yaml`.
+    let main = PathBuf::from(config_path.unwrap_or("settings.yaml"));
+    let poll = Duration::from_secs(config.reload.poll_interval_secs);
+    ConfigWatch::new(Some(main), poll)
+        .with_sources(transform_sources(&config.transforms))
+        .with_sighup(true)
 }
 
-/// The main config files a reload re-reads: `config_path`, or the working
-/// directory's `settings.yaml` that [`Config::load`] reads without one.
-fn main_config_files(config_path: Option<&str>) -> Vec<PathBuf> {
-    config_path.map_or_else(
-        || vec![PathBuf::from("settings.yaml")],
-        |path| vec![PathBuf::from(path)],
-    )
-}
-
-/// Reload trigger -- either from the file watcher or a manual SIGHUP.
-#[derive(Debug)]
-pub enum ReloadTrigger {
-    /// File changes detected by the poll-based watcher.
-    FileChange,
-    /// Manual SIGHUP received.
-    Manual,
-    /// Files a reload failed on are due to be tried again.
-    Retry,
+/// The transform files `transforms` names.
+fn transform_sources(transforms: &TransformConfig) -> Vec<WatchSource> {
+    let dir = transforms
+        .dir
+        .iter()
+        .map(|dir| WatchSource::dir(dir, &["yaml", "yml"]));
+    let files = transforms.files.iter().flatten();
+    dir.chain(files.map(|file| WatchSource::File(file.into())))
+        .collect()
 }
 
 /// Hand `Running` back at the end of a reload, but only while this loop still
@@ -281,26 +234,6 @@ async fn off_runtime<T: Send + 'static>(
         .map_err(|e| crate::Error::Config(format!("{what} did not finish: {e}")))?
 }
 
-/// [`FileSnapshot::capture`] on the blocking pool, or `None` when it did not
-/// finish.
-async fn snapshot(transforms: &TransformConfig, main: &[PathBuf]) -> Option<FileSnapshot> {
-    let (transforms, main) = (transforms.clone(), main.to_vec());
-    match off_runtime("the file snapshot", move || {
-        Ok(FileSnapshot::capture(&transforms, &main))
-    })
-    .await
-    {
-        Ok(files) => Some(files),
-        Err(e) => {
-            error!(error = %e, "could not read the watched files");
-            None
-        }
-    }
-}
-
-/// The longest the watcher waits before retrying files a reload failed on.
-const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
-
 /// What one reload attempt came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Attempt {
@@ -310,73 +243,6 @@ enum Attempt {
     NeedsRestart,
     /// The attempt failed, and the same files may reload once the cause clears.
     Failed,
-}
-
-/// A retry pending for files a reload failed on.
-#[derive(Debug, Clone, Copy)]
-struct Retry {
-    /// Attempts on these files that failed in a row.
-    failures: u32,
-    /// When the next one is due.
-    at: Instant,
-}
-
-/// Change detection for the reload loop: the files last seen, and a retry for
-/// an attempt that failed on them.
-///
-/// Seeing a change and applying it are kept apart, so a failure that clears
-/// -- a file not yet mounted, a Vector restarting -- is retried rather than
-/// waiting for the next edit.
-#[derive(Debug)]
-struct Watch {
-    seen: FileSnapshot,
-    retry: Option<Retry>,
-    base: Duration,
-}
-
-impl Watch {
-    /// Watch from `seen`, retrying a failure after `base`, doubling to
-    /// [`MAX_RETRY_BACKOFF`].
-    fn new(seen: FileSnapshot, base: Duration) -> Self {
-        Self {
-            seen,
-            retry: None,
-            base,
-        }
-    }
-
-    /// The trigger a poll that found `files` at `now` fires, if any.
-    fn poll(&mut self, files: FileSnapshot, now: Instant) -> Option<ReloadTrigger> {
-        if self.seen.has_changed(&files) {
-            self.seen = files;
-            return Some(ReloadTrigger::FileChange);
-        }
-        self.retry
-            .filter(|retry| now >= retry.at)
-            .map(|_| ReloadTrigger::Retry)
-    }
-
-    /// Record how an attempt that ended at `now` came out.
-    fn record(&mut self, attempt: Attempt, now: Instant) {
-        self.retry = match attempt {
-            Attempt::Done | Attempt::NeedsRestart => None,
-            Attempt::Failed => {
-                let failures = self.retry.map_or(1, |r| r.failures.saturating_add(1));
-                let doubled = self
-                    .base
-                    .saturating_mul(2_u32.saturating_pow(failures.saturating_sub(1)));
-                Some(Retry {
-                    failures,
-                    at: now + doubled.min(MAX_RETRY_BACKOFF.max(self.base)),
-                })
-            }
-        };
-    }
-
-    /// Take `files`, captured under the config just applied, as seen.
-    fn rebase(&mut self, files: FileSnapshot) {
-        self.seen = files;
-    }
 }
 
 /// What a reload attempt needs from the process around it.
@@ -567,10 +433,9 @@ impl Reloader {
     }
 }
 
-/// Run the config reload loop.
+/// Run the config reload loop over `watch`, from [`config_watch`].
 ///
-/// Polls for file changes at the configured interval and listens for
-/// manual reload triggers via the channel. When changes are detected:
+/// On a file change or a SIGHUP:
 ///
 /// 1. Re-load config (if big-dial config changed)
 /// 2. Classify the change (safe vs unsafe)
@@ -580,9 +445,10 @@ impl Reloader {
 /// 4. If unsafe: log warning (full restart requires pod recreation)
 ///
 /// A change that fails assembly or validation never reaches the config
-/// directory, and one Vector refuses is swapped back out. A failed attempt is
-/// retried on the same files after one poll interval, doubling to five
-/// minutes, until it succeeds or the files change again.
+/// directory, and one Vector refuses is swapped back out. A failed file change
+/// is retried on the same files, from twice the poll interval to one minute,
+/// until it succeeds or the files change again. With `reload.enabled` false a
+/// SIGHUP is logged and nothing is reloaded.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_reload_loop(
     config: Config,
@@ -591,16 +457,10 @@ pub async fn run_reload_loop(
     lifecycle: Lifecycle,
     metrics: Arc<crate::metrics::WrapperMetrics>,
     vector_pid: Arc<Mutex<Option<u32>>>,
-    mut reload_rx: mpsc::Receiver<ReloadTrigger>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut watch: ConfigWatch,
+    shutdown: CancellationToken,
 ) {
-    let poll_interval = Duration::from_secs(config.reload.poll_interval_secs);
-    let main = main_config_files(config_path.as_deref());
     let mut current_config = config;
-    let seen = snapshot(&current_config.transforms, &main)
-        .await
-        .unwrap_or_else(|| FileSnapshot::capture(&TransformConfig::default(), &[]));
-    let mut watch = Watch::new(seen, poll_interval);
     let reloader = Reloader {
         config_path,
         config_dir,
@@ -608,46 +468,52 @@ pub async fn run_reload_loop(
         metrics,
         vector_pid,
     };
+    watch.prime().await;
 
     info!(
+        enabled = current_config.reload.enabled,
         poll_interval_secs = current_config.reload.poll_interval_secs,
         "config reload loop started"
     );
 
     loop {
-        // Wait for either: poll interval, manual trigger, or shutdown
         let trigger = tokio::select! {
-            () = tokio::time::sleep(poll_interval) => {
-                let Some(files) = snapshot(&current_config.transforms, &main).await else {
-                    continue;
-                };
-                match watch.poll(files, Instant::now()) {
-                    Some(trigger) => trigger,
-                    None => continue,
-                }
-            }
-            Some(trigger) = reload_rx.recv() => trigger,
-            _ = shutdown.changed() => {
+            trigger = watch.next_trigger() => trigger,
+            () = shutdown.cancelled() => {
                 info!("reload loop shutting down");
                 return;
             }
         };
 
+        if trigger == ConfigTrigger::Sighup {
+            if !current_config.reload.enabled {
+                warn!("received SIGHUP, but reload.enabled is false; nothing reloaded");
+                continue;
+            }
+            security::config_changed("signal", "system", "SIGHUP received, manual config reload");
+        }
         info!(trigger = ?trigger, "reload triggered");
 
         let (attempt, applied) = reloader.attempt(&current_config).await;
         if let Some(applied) = applied {
+            let moved = applied.transforms != current_config.transforms;
             current_config = applied;
-            if let Some(files) = snapshot(&current_config.transforms, &main).await {
-                watch.rebase(files);
+            if moved {
+                watch.set_sources(transform_sources(&current_config.transforms));
+                watch.prime().await;
             }
         }
-        watch.record(attempt, Instant::now());
+        // An unapplied change stays pending, and the watch hands it out again.
+        if attempt != Attempt::Failed {
+            watch.applied();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
     use crate::config::loader::*;
 
@@ -760,117 +626,75 @@ mod tests {
         assert_eq!(classify_change(&old, &new), ChangeKind::Unsafe);
     }
 
-    #[test]
-    fn file_snapshot_detects_no_change() {
-        let config = base_config();
-        let s1 = FileSnapshot::capture(&config.transforms, &[]);
-        let s2 = FileSnapshot::capture(&config.transforms, &[]);
-        assert!(!s1.has_changed(&s2));
+    /// Whether the watcher `config` builds reports a change within `wait` of
+    /// `edit`.
+    async fn sees(config: &Config, main: &Path, edit: impl FnOnce(), wait: Duration) -> bool {
+        let mut watch = config_watch(config, main.to_str());
+        watch.prime().await;
+        edit();
+        let trigger = tokio::time::timeout(wait, watch.next_trigger()).await;
+        trigger.is_ok_and(|trigger| trigger == ConfigTrigger::FileChanged)
     }
 
-    #[test]
-    fn file_snapshot_detects_new_file() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let mut config = base_config();
-        config.transforms.dir = Some(dir.path().to_string_lossy().into_owned());
-
-        let s1 = FileSnapshot::capture(&config.transforms, &[]);
-
-        // Add a file
-        std::fs::write(dir.path().join("new.yaml"), "test").unwrap();
-        let s2 = FileSnapshot::capture(&config.transforms, &[]);
-
-        assert!(s1.has_changed(&s2));
+    /// Set a file's mtime, so only what the test changes tells two files apart.
+    fn set_mtime(path: &Path) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let mtime = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        file.set_modified(mtime).unwrap();
     }
 
-    /// `transforms.dir` and `transforms.files` live in the main config file,
-    /// so an edit to it alone is a change to reload.
-    #[test]
-    fn file_snapshot_detects_a_main_config_edit() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let main = dir.path().join("config.yaml");
-        std::fs::write(&main, "pipeline:\n  name: a\n").unwrap();
-        let config = base_config();
-
-        let before = FileSnapshot::capture(&config.transforms, std::slice::from_ref(&main));
-        let mtime = std::fs::metadata(&main).unwrap().modified().unwrap();
-        std::fs::write(&main, "pipeline:\n  name: b\n").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&main)
-            .unwrap()
-            .set_modified(mtime + Duration::from_secs(1))
-            .unwrap();
-        let after = FileSnapshot::capture(&config.transforms, std::slice::from_ref(&main));
-
-        assert!(before.has_changed(&after), "a main config edit went unseen");
-    }
-
-    fn snapshot_of(dir: &Path) -> FileSnapshot {
-        let mut config = base_config();
-        config.transforms.dir = Some(dir.to_string_lossy().into_owned());
-        FileSnapshot::capture(&config.transforms, &[])
-    }
-
-    /// A failure on unchanged files is retried after the poll interval, then
-    /// at double the wait each time to the cap. A change goes at once, and a
-    /// success or a change needing a restart stops the retries.
-    #[test]
-    fn a_failed_reload_is_retried_with_backoff_until_it_succeeds() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("a.yaml"), "a").unwrap();
-        let base = Duration::from_secs(30);
-        let start = Instant::now();
-        let mut watch = Watch::new(snapshot_of(dir.path()), base);
-        let at = |secs: u64| start + Duration::from_secs(secs);
-
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(30)).is_none(),
-            "nothing to do"
-        );
-
-        std::fs::write(dir.path().join("b.yaml"), "b").unwrap();
-        assert!(matches!(
-            watch.poll(snapshot_of(dir.path()), at(30)),
-            Some(ReloadTrigger::FileChange)
-        ));
-        watch.record(Attempt::Failed, at(30));
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(59)).is_none(),
-            "before the backoff"
-        );
-        assert!(matches!(
-            watch.poll(snapshot_of(dir.path()), at(60)),
-            Some(ReloadTrigger::Retry)
-        ));
-        watch.record(Attempt::Failed, at(60));
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(119)).is_none(),
-            "the wait doubles"
-        );
-        assert!(watch.poll(snapshot_of(dir.path()), at(120)).is_some());
-        for _ in 0..10 {
-            watch.record(Attempt::Failed, at(120));
+    /// The main config file, a file added to `transforms.dir`, a listed file
+    /// and a kubelet ConfigMap update are all changes. A ConfigMap update
+    /// repoints `..data`, leaving the file names themselves untouched.
+    #[tokio::test]
+    async fn the_watch_sees_every_way_the_watched_files_change() {
+        let root = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let (main, listed, dir) = (at("config.yaml"), at("listed.yaml"), at("mounted"));
+        std::fs::write(&main, "a: 1\n").unwrap();
+        std::fs::write(&listed, "a: 1\n").unwrap();
+        for version in ["..v1", "..v2"] {
+            let file = dir.join(version).join("01.yaml");
+            std::fs::create_dir_all(dir.join(version)).unwrap();
+            std::fs::write(&file, "a: 1\n").unwrap();
+            set_mtime(&file);
         }
-        assert!(watch.poll(snapshot_of(dir.path()), at(419)).is_none());
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(420)).is_some(),
-            "capped at five minutes"
-        );
+        std::os::unix::fs::symlink("..v1", dir.join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/01.yaml", dir.join("01.yaml")).unwrap();
 
-        watch.record(Attempt::Done, at(420));
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(10_000)).is_none(),
-            "a success stops it"
-        );
+        let mut config = base_config();
+        config.reload.poll_interval_secs = 1;
+        config.transforms.dir = Some(dir.to_string_lossy().into_owned());
+        config.transforms.files = Some(vec![listed.to_string_lossy().into_owned()]);
+        let wait = Duration::from_secs(10);
 
-        std::fs::write(dir.path().join("c.yaml"), "c").unwrap();
-        assert!(watch.poll(snapshot_of(dir.path()), at(10_000)).is_some());
-        watch.record(Attempt::NeedsRestart, at(10_000));
-        assert!(
-            watch.poll(snapshot_of(dir.path()), at(20_000)).is_none(),
-            "no retry gives a change the restart it needs"
-        );
+        let edit = || std::fs::write(&main, "a: 22\n").unwrap();
+        assert!(sees(&config, &main, edit, wait).await, "main config edit");
+        let edit = || std::fs::write(&listed, "a: 22\n").unwrap();
+        assert!(sees(&config, &main, edit, wait).await, "listed file edit");
+        let edit = || std::fs::write(dir.join("02.yml"), "b: 1\n").unwrap();
+        assert!(sees(&config, &main, edit, wait).await, "file added");
+        let repoint = |version: &str| {
+            std::os::unix::fs::symlink(version, dir.join("..data_tmp")).unwrap();
+            std::fs::rename(dir.join("..data_tmp"), dir.join("..data")).unwrap();
+        };
+        let linked = dir.join("01.yaml");
+        let entry = || {
+            let meta = std::fs::symlink_metadata(&linked).unwrap();
+            (meta.ino(), meta.modified().unwrap())
+        };
+        let before = entry();
+        let swap = || repoint("..v2");
+        assert!(sees(&config, &main, swap, wait).await, "ConfigMap swap");
+        config.transforms = TransformConfig::default();
+        let swap = || repoint("..v1");
+        assert!(sees(&config, &linked, swap, wait).await, "main file swap");
+        assert_eq!(entry(), before, "a swap leaves the file's own entry alone");
+
+        config.reload.enabled = false;
+        let edit = || std::fs::write(&main, "a: 333\n").unwrap();
+        let brief = Duration::from_millis(1500);
+        assert!(!sees(&config, &main, edit, brief).await, "reload disabled");
     }
 
     /// Serve `bodies` in turn as Vector's exporter, one per connection, the
