@@ -25,8 +25,8 @@ const STARTUP: Duration = Duration::from_secs(30);
 /// How long SIGTERM may take to end a supervisor whose stand-in exits on TERM.
 const STOP: Duration = Duration::from_secs(10);
 
-/// The run dir turns hot reload off, so nothing reads the reload channel: a
-/// burst of SIGHUPs past its capacity must still leave SIGTERM answered.
+/// The run dir turns hot reload off: a burst of SIGHUPs must neither end the
+/// process nor leave SIGTERM unanswered.
 #[tokio::test]
 async fn a_burst_of_sighups_never_holds_up_sigterm() {
     let dir = TempDir::new().expect("run dir");

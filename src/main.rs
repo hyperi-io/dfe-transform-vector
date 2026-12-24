@@ -24,17 +24,16 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
-use scalo::logger::security::{self, SecurityEvent, SecurityOutcome};
+use scalo::logger::security::{SecurityEvent, SecurityOutcome};
 use scalo::tls::{ClientTlsConfig, TlsException};
 use scalo::version_check::VersionCheckConfig;
-use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, error, info, warn};
 
 use dfe_transform_vector::bridge::{self, BridgeRuntime};
 use dfe_transform_vector::config::Config;
 use dfe_transform_vector::config::assembler;
 use dfe_transform_vector::config::loader::ENV_PREFIX;
-use dfe_transform_vector::config::reload::{ReloadTrigger, run_reload_loop};
+use dfe_transform_vector::config::reload::{config_watch, run_reload_loop};
 use dfe_transform_vector::config::validate::{
     check_vector_version, vector_validate, warn_if_disk_buffer_is_ephemeral,
 };
@@ -349,83 +348,36 @@ async fn run_transform_service(
         pressure_feed,
     );
 
-    // Shutdown signal channel
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    // Reload channel: SIGHUP handler and file watcher send triggers
-    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<ReloadTrigger>(4);
-
     // scalo cancels `runtime.shutdown` on SIGTERM or SIGINT once its Kubernetes
     // pre-stop delay has passed, so the pod leaves its Service endpoints before
-    // intake stops. SIGHUP is a manual reload.
-    let shutdown_tx_signal = shutdown_tx.clone();
-    let reload_tx_signal = reload_tx.clone();
+    // intake stops.
     let stop = runtime.shutdown.clone();
-    #[allow(clippy::unwrap_used)]
     tokio::spawn(async move {
-        let mut sighup =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap();
-
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => {
-                    info!("shutdown requested");
-                    SecurityEvent::new("process.shutdown", "signal", SecurityOutcome::Success)
-                        .actor("system")
-                        .detail("graceful shutdown initiated")
-                        .emit();
-                    let _ = shutdown_tx_signal.send(true);
-                    return;
-                }
-                // Never awaits: a send blocked on a full or unread channel would
-                // stop this loop reading SIGTERM.
-                _ = sighup.recv() => match reload_tx_signal.try_send(ReloadTrigger::Manual) {
-                    Ok(()) => {
-                        info!("received SIGHUP, triggering manual config reload");
-                        security::config_changed("signal", "system", "SIGHUP received, manual config reload");
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        info!("received SIGHUP while a reload is already pending; folded into it");
-                    }
-                    Err(TrySendError::Closed(_)) => {
-                        warn!("received SIGHUP, but reload.enabled is false; nothing reloaded");
-                    }
-                }
-            }
-        }
+        stop.cancelled().await;
+        info!("shutdown requested");
+        SecurityEvent::new("process.shutdown", "requested", SecurityOutcome::Success)
+            .actor("system")
+            .detail("graceful shutdown initiated")
+            .emit();
     });
 
-    // Spawn config reload loop (if enabled)
-    if config.reload.enabled {
-        let reload_config = config.clone();
-        let reload_config_path = common.config.clone();
-        let reload_config_dir = config_dir.clone();
-        let reload_lifecycle = lifecycle.clone();
-        let reload_metrics = metrics.clone();
-        let reload_pid = vector_pid.clone();
-        let reload_shutdown = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            run_reload_loop(
-                reload_config,
-                reload_config_path,
-                reload_config_dir,
-                reload_lifecycle,
-                reload_metrics,
-                reload_pid,
-                reload_rx,
-                reload_shutdown,
-            )
-            .await;
-        });
-    } else {
-        // Closed, so a SIGHUP is reported as ignored rather than queued.
-        drop(reload_rx);
-    }
+    // Built here rather than in the task, so SIGHUP is taken from this point on.
+    let watch = config_watch(&config, common.config.as_deref());
+    tokio::spawn(run_reload_loop(
+        config.clone(),
+        common.config.clone(),
+        config_dir.clone(),
+        lifecycle.clone(),
+        metrics.clone(),
+        vector_pid.clone(),
+        watch,
+        runtime.shutdown.clone(),
+    ));
 
     // Direct transport: carry records between DFE's Push protocol and Vector's.
     // Bound before Vector is spawned, so a port that cannot be taken fails
     // startup rather than surfacing once the pod is already Ready.
-    let inbound_stop = CancellationToken::new();
+    let inbound_stop = runtime.shutdown.child_token();
     let outbound_stop = CancellationToken::new();
     // On its own token, so it outlives the bridge and takes the dead letters
     // of what the legs drain at shutdown.
@@ -453,31 +405,12 @@ async fn run_transform_service(
             dlq: dlq.clone().map(Arc::new),
         };
         let bridge = bridge::Bridge::build(&config, lent).await?;
-        // Intake stops with the shutdown signal. The leg back from Vector stays
-        // up until Vector has flushed and exited.
-        let mut signal = shutdown_tx.subscribe();
-        let stop = inbound_stop.clone();
-        tokio::spawn(async move {
-            while !*signal.borrow() {
-                if signal.changed().await.is_err() {
-                    break;
-                }
-            }
-            stop.cancel();
-        });
-        // A failed leg shuts the service down as SIGTERM would, so the process
-        // exits non-zero and the pod restarts.
-        let failed = CancellationToken::new();
-        let on_failure = failed.clone();
-        let shutdown_on_failure = shutdown_tx.clone();
-        tokio::spawn(async move {
-            on_failure.cancelled().await;
-            let _ = shutdown_on_failure.send(true);
-        });
+        // A failed leg cancels the shutdown token, as SIGTERM does, so the
+        // process exits non-zero and the pod restarts.
         Some(tokio::spawn(bridge.run(
             inbound_stop.clone(),
             outbound_stop.clone(),
-            failed,
+            runtime.shutdown.clone(),
         )))
     } else {
         None
@@ -493,7 +426,7 @@ async fn run_transform_service(
         vector_pid.clone(),
         metrics.crashes_total.clone(),
         metrics.restarts_total.clone(),
-        shutdown_rx,
+        runtime.shutdown.clone(),
     )
     .await;
 

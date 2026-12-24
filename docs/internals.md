@@ -150,7 +150,7 @@ While `dlq.enabled` is true, records a transform errors on are routed too. Each 
 
 ## Scaling and failure
 
-The watcher polls the config file and the `.yaml` and `.yml` files of `transforms.dir`, or the listed `transforms.files`, every `reload.poll_interval_secs` (30 by default). A SIGHUP to the supervisor starts the same reload. Enrichment table files are not watched, and with `reload.enabled: false` nothing is, and a SIGHUP is logged and ignored.
+The watcher polls the config file and the `.yaml` and `.yml` files of `transforms.dir`, or the listed `transforms.files`, every `reload.poll_interval_secs` (30 by default). A kubelet ConfigMap update, which repoints the `..data` symlink, counts as a change. A SIGHUP to the supervisor starts the same reload. Enrichment table files are not watched, and with `reload.enabled: false` nothing is, and a SIGHUP is logged and ignored.
 
 1. The config is re-read and validated.
 2. A change to the app's keys outside the `transforms` block is rejected. The watcher logs `non-transform config changed -- requires pod restart`, counts `rejected`, and keeps the running config. The change stays in the file, so every later transform change is rejected until the pod restarts or the edit is reverted, which lets the next transform change reload. scalo's sections in the file are read once at startup and not compared: an edit to one needs a restart, and the watcher reloads the transforms and counts `success` without applying it.
@@ -158,7 +158,7 @@ The watcher polls the config file and the `.yaml` and `.yml` files of `transform
 4. The two directories swap in one `renameat2(RENAME_EXCHANGE)`, so a Vector restarted mid-reload reads the old directory or the staged one. A filesystem that can't swap directories gets the files copied in place, which is not atomic.
 5. Vector gets a SIGHUP, and its exporter is read for the outcome: `vector_reloaded_total` counts `success`, a refusal in `vector_component_errors_total` counts `error` and swaps the old directory back, and no answer within 60 s counts `unconfirmed`.
 
-A failed attempt is retried on the same files after one poll interval, doubling to five minutes. `transform_vector_config_reloads_total{result}` counts `success`, `error`, `rejected` and `unconfirmed`. scalo's `config_reloads_total{result}` counts `success` and `error`, a rejection included.
+A failed file change is retried on the same files, from twice the poll interval to one minute. A failed SIGHUP reload of unchanged files waits for the next change or SIGHUP. `transform_vector_config_reloads_total{result}` counts `success`, `error`, `rejected` and `unconfirmed`. scalo's `config_reloads_total{result}` counts `success` and `error`, a rejection included.
 
 In a chart deployment an edit to the config or a file set rolls the pods anyway, because the chart hashes both into the pod template.
 

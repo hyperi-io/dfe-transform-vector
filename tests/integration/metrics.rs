@@ -237,7 +237,8 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
     let backoff = Backoff::new(Duration::from_millis(15), Duration::from_millis(15));
     let lifecycle = Lifecycle::new();
     let pid = Arc::new(Mutex::new(None));
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let stop = shutdown.clone();
 
     let crashes = metrics.crashes_total.clone();
     let restarts = metrics.restarts_total.clone();
@@ -253,7 +254,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
             pid,
             crashes,
             restarts,
-            shutdown_rx,
+            stop,
         )
         .await;
     });
@@ -269,7 +270,7 @@ async fn run_lifecycle_increments_crash_and_restart_counters() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let _ = shutdown_tx.send(true);
+    shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 
     // Process-shared global recorder: assert non-zero, not an exact value.
