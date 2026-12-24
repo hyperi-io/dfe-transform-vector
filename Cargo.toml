@@ -64,6 +64,10 @@ clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 # Record payloads across the direct-transport bridge, which moves bytes rather
 # than copying them between the two gRPC legs.
 bytes = ">=1.12.2, <2"
+# A failed record comes back from Vector on the direct transport as base64,
+# under a random key.
+base64 = ">=0.23.1, <0.24"
+uuid = { version = ">=1.29.3, <2", features = ["v4"] }
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"

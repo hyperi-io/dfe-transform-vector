@@ -86,7 +86,7 @@ All of them are on `metrics.address`, 9090 by default. `/readyz` answers 503 `{"
 
 With `source.acknowledgements.enabled`, the default, delivery is at-least-once on both transports. On bus the sink's acknowledgements hold Vector's source offsets until delivery, so a crash redelivers from the last committed offset. On direct a push is answered once the next hop has it. With acknowledgements off, both answer at receipt.
 
-On direct a record over the next stage's message-size ceiling goes to scalo's file DLQ, NDJSON under `/var/spool/scalo/dlq` on the contract's `dlq` writable path. With `dlq.enabled: false` it is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`. A record Vector rejects for good is dropped and counted under `reason="rejected"`, whatever `dlq` says. On bus a record over the producer's ceiling goes to `sink.dlq_topic` (see [Config engine](internals.md#interfaces)), counted in `vector_component_sent_events_total{component_id="dfe_dlq_sink"}` and in no drop counter. It counts under `too_large` only when the DLQ sink rejects it for good, or with `dlq.enabled: false`, and the Kafka sink's rejections count under `rejected`. When no enabled DLQ backend can start, such as a file DLQ with no writable directory off the image, a direct run logs `DLQ enabled but no backend started` and leaves dead letters unacknowledged at their source. Point `dlq.file.path` at a directory you can write.
+A record that fails a transform, is over the next stage's message-size ceiling, or on direct isn't JSON, is a dead letter ([what doesn't become one](architecture.md#design-considerations)). On direct it goes to scalo's file DLQ, NDJSON under `/var/spool/scalo/dlq` on the contract's `dlq` writable path. On bus it goes to `sink.dlq_topic` (see [Config engine](internals.md#interfaces)), counted in `vector_component_sent_events_total{component_id="dfe_dlq_sink"}` and in no drop counter. With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`. A record Vector or a broker rejects for good is dropped and counted under `reason="rejected"`, whatever `dlq` says. When no enabled DLQ backend can start, such as a file DLQ with no writable directory off the image, a direct run logs `DLQ enabled but no backend started` and leaves dead letters unacknowledged at their source. Point `dlq.file.path` at a directory you can write.
 
 On bus Vector holds the records, bounded by its `buffer` settings and the container's memory limit.
 
@@ -105,12 +105,13 @@ Metric names are bare unless `metrics.namespace` is set, and `dfe-transform-vect
 | Supervisor metric | Vector counter it reads |
 |---|---|
 | `records_received_total` | `vector_component_received_events_total{component_id="dfe_source"}` |
-| `records_processed_total`, `records_delivered_total` | `vector_component_sent_events_total{component_id="dfe_sink"}` |
+| `records_processed_total`, `records_delivered_total` | `vector_component_sent_events_total{component_id="dfe_sink"}`, less the failed records direct carries back (`vector_component_received_events_total{component_id="dfe_failed_return"}`) |
+| `records_filtered_total` | `vector_component_discarded_events_total{component_id="dfe_failed"}`, the VRL aborts |
 | `records_error_total` | `vector_component_discarded_events_total` on `dfe_sink`, `dfe_size_cap` and `dfe_dlq_sink` |
 | `transform_vector_sink_errors_total` | `vector_component_errors_total{component_id="dfe_sink"}` |
-| `pipeline_dead_letters_dropped_total{reason="too_large"}` | the growth of `vector_component_discarded_events_total` on `dfe_size_cap` and on `dfe_dlq_sink` |
+| `pipeline_dead_letters_dropped_total{reason="too_large"}` | the growth of `vector_component_discarded_events_total` on `dfe_size_cap` |
 | Dead letters held by the DLQ topic, with no supervisor counter of their own | `vector_component_sent_events_total{component_id="dfe_dlq_sink"}`, merged with the other `vector_*` series |
-| `pipeline_dead_letters_dropped_total{reason="rejected"}` | the growth of `vector_component_discarded_events_total` on `dfe_sink` |
+| `pipeline_dead_letters_dropped_total{reason="rejected"}` | the growth of `vector_component_discarded_events_total` on `dfe_sink` and `dfe_dlq_sink` |
 
 The scrape reads Vector's exporter on scalo's metrics interval and re-registers every sample. A failed scrape is not fatal: it counts `transform_vector_scrape_failures_total`, warns at most once every five minutes, and leaves readiness as it was. A response over 4 MiB is a failed scrape, not a partial merge. A counter is set with `absolute` and carried across Vector restarts: a total that falls is a restarted Vector, and the old count becomes a base. A histogram arrives pre-aggregated, so each `_bucket` registers as a counter with its `le` label. A gauge Vector stops reporting is zeroed after `metrics.vector_metrics_expiry_ticks` scrapes, a counter is forgotten after 240, and at most 50,000 series merge.
 

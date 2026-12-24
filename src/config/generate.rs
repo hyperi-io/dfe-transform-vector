@@ -66,7 +66,7 @@ const WITHIN_CAP_OUTPUT: &str = "within_cap";
 const UNMATCHED_OUTPUT: &str = "_unmatched";
 
 /// `service` in a dead-letter entry, as scalo's DLQ names its producer.
-const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
+pub(super) const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
 
 /// The common-header fields scalo's DLQ copies from the original event beside
 /// its payload.
@@ -389,8 +389,23 @@ pub fn dead_letter_payload_cap(sink: &SinkConfig, dlq: &DlqConfig) -> u64 {
     configured.min(kafka_fit)
 }
 
+/// VRL that copies the header fields of the record at `record` into `header`,
+/// while they fit in `budget` bytes together. `record` is `""` for the event.
+pub(super) fn header_copy_vrl(record: &str, budget: &str) -> String {
+    let mut program = "header = {}\nheader_bytes = 0\nheader_dropped = []\n".to_string();
+    for field in DLQ_HEADER_FIELDS {
+        program.push_str(&format!(
+            "if !is_null({record}.{field}) {{\n  size = length(encode_json({record}.{field}))\n  \
+             if header_bytes + size <= {budget} {{\n    header.{field} = {record}.{field}\n    \
+             header_bytes = header_bytes + size\n  }} else {{\n    \
+             header_dropped = push(header_dropped, \"{field}\")\n  }}\n}}\n"
+        ));
+    }
+    program
+}
+
 /// A VRL string literal for `text`.
-fn vrl_string(text: &str) -> String {
+pub(super) fn vrl_string(text: &str) -> String {
     let mut literal = String::with_capacity(text.len() + 2);
     literal.push('"');
     for c in text.chars() {
@@ -416,17 +431,10 @@ fn vrl_string(text: &str) -> String {
 fn dead_letter_source(sink: &SinkConfig, dlq: &DlqConfig) -> String {
     let cap = dead_letter_payload_cap(sink, dlq);
     let mut program = format!(
-        "body = {}\noriginal = length(body)\nheader = {{}}\nheader_bytes = 0\nheader_dropped = []\n",
+        "body = {}\noriginal = length(body)\n",
         encoded_record(sink),
     );
-    for field in DLQ_HEADER_FIELDS {
-        program.push_str(&format!(
-            "if !is_null(.{field}) {{\n  size = length(encode_json(.{field}))\n  \
-             if header_bytes + size <= {cap} {{\n    header.{field} = .{field}\n    \
-             header_bytes = header_bytes + size\n  }} else {{\n    \
-             header_dropped = push(header_dropped, \"{field}\")\n  }}\n}}\n"
-        ));
-    }
+    program.push_str(&header_copy_vrl("", &cap.to_string()));
     program.push_str(&format!(
         "head = slice!(body, 0, {cap} - header_bytes)\n\
          . = header\n\
