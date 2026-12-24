@@ -186,6 +186,8 @@ impl ServiceApp for App {
 #[tokio::main]
 async fn main() {
     let mut app = App::parse();
+    // `assemble`, the metrics address and the reload watch read the file `run_app` loads.
+    app.common.config = app.common.config_path(ENV_PREFIX);
 
     // Handle deployment artefact and assemble commands before entering the
     // ServiceApp lifecycle (these don't need the full logging/config/run pipeline)

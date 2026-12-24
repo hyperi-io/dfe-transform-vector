@@ -273,51 +273,74 @@ fn cli_config_check_reports_the_config_files_metrics_and_log_settings() {
     )
     .expect("write config");
 
+    let mut by_flag = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"));
+    by_flag.arg("--config").arg(&path);
+    let mut by_env = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"));
+    by_env.env("DFE_TRANSFORM_VECTOR_CONFIG", &path);
+
+    for (named_by, mut command) in [("--config", by_flag), ("the env var", by_env)] {
+        let output = command
+            .arg("config-check")
+            .output()
+            .expect("failed to run binary");
+
+        assert!(
+            output.status.success(),
+            "config-check failed with the file named by {named_by}. stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Match the REPORTED key, not the string anywhere in the output:
+        // config-check also dumps the parsed struct, so a substring search finds
+        // `address: "0.0.0.0:19099"` there and passes while the resolver still
+        // says 9090.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reported = |key: &str| -> String {
+            stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with(key))
+                .unwrap_or_else(|| panic!("config-check reported no `{key}`:\n{stderr}"))
+                .trim_start_matches(key)
+                .trim()
+                .to_string()
+        };
+
+        assert_eq!(
+            ["metrics_addr", "log_level", "log_format"].map(reported),
+            ["0.0.0.0:19099", "warn", "text"],
+            "the file named by {named_by} never reached the listener and the logger"
+        );
+    }
+}
+
+/// `assemble` reads the file `DFE_TRANSFORM_VECTOR_CONFIG` names, as `run` does.
+#[test]
+fn cli_assemble_reads_the_file_the_env_var_names() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        "pipeline:\n  name: smoke\ndfe_source: smoke_source\n\
+         vector:\n  version_check: disabled\n",
+    )
+    .expect("write config");
+    let assembled = dir.path().join("vector");
+
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
-        .args([
-            "--config",
-            path.to_str().expect("utf8 path"),
-            "config-check",
-        ])
+        .env("DFE_TRANSFORM_VECTOR_CONFIG", &path)
+        .arg("assemble")
+        .arg(&assembled)
         .output()
         .expect("failed to run binary");
 
     assert!(
         output.status.success(),
-        "config-check failed. stderr: {}",
+        "assemble failed. stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Match the REPORTED key, not the string anywhere in the output:
-    // config-check also dumps the parsed struct, so a substring search finds
-    // `address: "0.0.0.0:19099"` there and passes while the resolver still
-    // says 9090.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reported = |key: &str| -> String {
-        stderr
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with(key))
-            .unwrap_or_else(|| panic!("config-check reported no `{key}`:\n{stderr}"))
-            .trim_start_matches(key)
-            .trim()
-            .to_string()
-    };
-
-    assert_eq!(
-        reported("metrics_addr"),
-        "0.0.0.0:19099",
-        "metrics.address never reached the address the process binds"
-    );
-    assert_eq!(
-        reported("log_level"),
-        "warn",
-        "logging.level never reached the logger"
-    );
-    assert_eq!(
-        reported("log_format"),
-        "text",
-        "logging.format never reached the logger"
-    );
+    let source =
+        std::fs::read_to_string(assembled.join("00_source.yaml")).expect("read 00_source.yaml");
+    assert!(source.contains("smoke_source_land"), "{source}");
 }
 
 #[test]
