@@ -47,11 +47,11 @@
 //! it already holds.
 //!
 //! A record leaves without being delivered only when no resend could deliver
-//! it: one over the next stage's message-size ceiling, or one Vector refused for
-//! good (a sink it feeds rejected it, or it could not use the request). The
-//! first goes to the DLQ, and its push is answered once the DLQ holds it. The
-//! second, refused only once it is sent, is released dropped and counted in
-//! `pipeline_dead_letters_dropped_total`, so it is not resent forever.
+//! it: one over the next stage's message-size ceiling, one nested too deep for
+//! Vector to decode, one in a run Vector rejects for good, or one the next stage
+//! dead-letters. Each goes to the DLQ, and its push is answered once the DLQ
+//! holds it. With `dlq.enabled` off it is dropped and counted in
+//! `pipeline_dead_letters_dropped_total`.
 //!
 //! With `dlq.enabled`, two more records go to the DLQ: one that isn't JSON, at
 //! intake, and one a transform errored on, which Vector hands back through its
