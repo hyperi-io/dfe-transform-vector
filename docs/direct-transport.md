@@ -4,11 +4,14 @@ The direct transport runs [dfe-transform-vector](architecture.md) with no broker
 
 | | |
 |---|---|
-| Repo | [hyperi-io/dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), `src/bridge.rs` |
-| Image and chart | `ghcr.io/hyperi-io/dfe-transform-vector`. The chart opens the Push port when `config.source.transport` is `direct` or `grpc` |
-| Config reference | `source.transport`, `source.listen`, `source.listen_tls`, `source.allow_insecure_transport`, `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology |
-| Endpoints | Push listener on `source.listen` (`0.0.0.0:6000`). Loopback legs on `bridge.to_vector` (`127.0.0.1:6100`) and `bridge.from_vector` (`127.0.0.1:6101`) |
-| Metrics | `pipeline_dead_letters_dropped_total{reason}` on `:9090/metrics` |
+| Repo | [hyperi-io/dfe-transform-vector][repo], `src/bridge.rs` |
+| Image | `ghcr.io/hyperi-io/dfe-transform-vector` |
+| Push listener | `source.listen`, `0.0.0.0:6000` |
+| Leg to Vector | `bridge.to_vector`, `127.0.0.1:6100` |
+| Leg from Vector | `bridge.from_vector`, `127.0.0.1:6101` |
+| Metrics | `pipeline_dead_letters_dropped_total{reason}` |
+
+The config keys are `source.transport`, `source.listen`, `source.listen_tls`, `source.allow_insecure_transport`, `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` and `bridge` in [config.example.yaml](../config.example.yaml). [templates/direct.yaml](../templates/direct.yaml) is the whole topology. The chart opens the Push port when `config.source.transport` is `direct` or `grpc`.
 
 `source.transport` and `sink.transport` each pick `bus` or `direct`, so a stage can take Kafka in and push out, or the reverse. A stage with one end on `direct` runs that half of the bridge alone, and the transform you write is the same either way.
 
@@ -113,7 +116,7 @@ With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One 
 
 ## Interfaces
 
-In a DFE deployment the supervisor generates the `sources:` and `sinks:` blocks, so a whole template mounted as a transform file is refused. `templates/bus.yaml` and `templates/direct.yaml` both pass `vector validate` as they stand. Copy a template's `transforms:` block, not the file.
+In a DFE deployment the supervisor generates the `sources:` and `sinks:` blocks, so a whole template mounted as a transform file is rejected. `templates/bus.yaml` and `templates/direct.yaml` both pass `vector validate` as they stand. Copy a template's `transforms:` block, not the file.
 
 `source.listen_tls` serves the intake listener over TLS, and takes scalo's server `tls` section (`profile`, `cert_file`, `key_file`, `ca_files`, `client_auth`). `sink.endpoint_tls` is scalo's client `tls` section for an `https://` `sink.endpoint` (`profile`, `trust`, `ca_paths`, `server_name`). Both are in scalo-rs `docs/api/tls.md`. Unset, the intake serves plaintext, and a section beside an `http://` endpoint stops startup. The loopback legs stay plaintext inside the pod.
 
@@ -141,17 +144,21 @@ Both listeners are built armed, so a push is held until the pipeline releases it
 
 Only the intake sheds under memory pressure. The return leg drains everything the intake holds, so shedding it would stall the stage until the holds expired into duplicates. Both listeners lease held bytes on the runtime's memory guard.
 
-A record over the next stage's size ceiling goes to the DLQ, or is dropped and counted with the DLQ off. A record Vector refused for good is released dropped and counted. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
+A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode, a run Vector rejects for good (its answer names no record) and a record the next stage dead-letters. With the DLQ off each is dropped and counted, an oversize record under `reason="too_large"` and the rest under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
 
 ## Key metrics
 
+Read these from `:9090/metrics`:
+
 | Metric | Healthy when |
 |---|---|
-| `pipeline_dead_letters_dropped_total{reason="too_large"}` | Flat. A rise is records over the next stage's ceiling with no DLQ |
-| `pipeline_dead_letters_dropped_total{reason="rejected"}` | Flat. A rise is Vector refusing records for good |
+| `pipeline_dead_letters_dropped_total{reason="too_large"}` | Flat. A rise is oversize records with no DLQ |
+| `pipeline_dead_letters_dropped_total{reason="rejected"}` | Flat. A rise is records rejected for good and dropped |
 | `records_delivered_total` | Tracks `records_received_total` |
 
 ## Related
 
 - [Vector](vector.md), the process between the two legs
 - [Config engine](internals.md), which writes the `vector` source and sink
+
+[repo]: https://github.com/hyperi-io/dfe-transform-vector

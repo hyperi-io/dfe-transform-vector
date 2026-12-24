@@ -29,9 +29,9 @@ On the quiet bench mule, in this order:
 4. Pick one logical CPU on each of two physical performance cores (`/sys/devices/cpu_core/cpus`, cores from the `lscpu -e` CORE column) and leave their SMT siblings idle.
 5. Warm both together for 45 s, one `taskset -c <cpu> timeout 45 sh -c 'while :; do :; done'` on each.
 6. Run pinned to both, with `perf` on `PATH` and the `gungraun-runner` `Cargo.lock` resolves (`hyperi-ci bench install-runner`).
-7. Read `hyperi-ai remote who --host <mule>` each minute of the run and `coord lease show` after it, then release the lease.
+7. Read `hyperi-ai herd top <mule>` each minute of the run and `coord lease show` after it, then release the lease.
 
-An agent sends steps 2 to 6 as one `hyperi-ai remote run --quiet -- <cmd>` job. The `bench:` block in `.hyperi-ci.yaml` names the target and its features for the `hyperi-ci bench` verbs. `hyperi-ci bench table --before <rev> --after <rev> --build-only --out <dir>` builds both revisions into one bundle, `--wait-load <dir> --cpus <a>,<b>` waits for a quiet host and warms the CPUs, and `--reuse <dir> --cpus <a>,<b>` reads both sides in three ABBA blocks and writes `table.tsv`. A repo with no baseline adds `--first-baseline` to the build and the read. Without the verbs:
+An agent sends steps 2 to 6 as one `hyperi-ai remote run --bench --host <mule> -- <cmd>` job. The `bench:` block in `.hyperi-ci.yaml` names the target and its features for the `hyperi-ci bench` verbs. `hyperi-ci bench table --before <rev> --after <rev> --build-only --out <dir>` builds both revisions into one bundle, `--wait-load <dir> --cpus <a>,<b>` waits for a quiet host and warms the CPUs, and `--reuse <dir> --cpus <a>,<b>` reads both sides in three ABBA blocks and writes `table.tsv`. A repo with no baseline adds `--first-baseline` to the build and the read. Without the verbs:
 
 ```bash
 taskset -c <a>,<b> cargo bench --bench instr --features jemalloc -- --default-tool=perf --nocapture
@@ -59,14 +59,14 @@ None yet.
 
 ## Workloads
 
-W1 is one inbound push of B = 100 records, cycled from 6 payloads: 4 JSON events, a plain text line and a JSON array (`benches/instr/fixtures/w1/events.ndjson`). Each arm takes it one stage further, in the order the bridge runs them.
+W1 is one inbound push of B = 100 records, cycled from 6 payloads: 4 JSON events, a plain text line and a JSON array (`benches/instr/fixtures/w1/events.ndjson`). Each arm takes it one stage further, in the order the bridge runs them. No bridge change touches the control arm.
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each payload, the drift check no bridge change touches | control | 20,000 | 100 | batch | - | - | - | - | none | no | none |
-| `event_batch_b100` | Each payload read as the JSON event Vector's protocol carries | json | 20,000 | 100 | batch | - | - | - | - | none | no | none |
-| `depth_batch_b100` | Each event checked against Vector's decode depth | json, depth | 20,000 | 100 | batch | - | - | - | - | none | no | none |
-| `wrap_batch_b100` | Each admitted event wrapped as a Vector log event | json, depth, wrapped | 20,000 | 100 | batch | - | - | - | - | none | no | none |
+|---|---|---|---:|---:|---|---:|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each payload, the drift check | control | 20,000 | 100 | batch | - | - | - | - | - | no | - |
+| `event_batch_b100` | Each payload read as the JSON event Vector carries | json | 20,000 | 100 | batch | - | - | - | - | - | no | - |
+| `depth_batch_b100` | Each event checked against Vector's decode depth | json, depth | 20,000 | 100 | batch | - | - | - | - | - | no | - |
+| `wrap_batch_b100` | Each admitted event wrapped as a Vector log event | json, depth, wrapped | 20,000 | 100 | batch | - | - | - | - | - | no | - |
 
 The arms run on one thread with no runtime. Outside every arm: the two gRPC hops, the run split by size, the dead-letter path, the Vector child process and every transform inside it.
 

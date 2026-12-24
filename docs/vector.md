@@ -4,11 +4,15 @@ Vector is the child process in [dfe-transform-vector](architecture.md) that does
 
 | | |
 |---|---|
-| Repo | [hyperi-io/dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), `src/vector/`, `src/health.rs` and `src/metrics/` |
-| Image and chart | `ghcr.io/hyperi-io/dfe-transform-vector`, which bakes the upstream Vector release `VECTOR_VERSION` pins in `src/deployment.rs` |
-| Config reference | `vector`, `metrics` and `source.acknowledgements` in [config.example.yaml](../config.example.yaml) |
-| Endpoints | `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on 9090. Vector's exporter on `127.0.0.1:9598`, loopback only |
-| Metrics | `transform_vector_lifecycle_state`, `crashes_total`, `restarts_total` and every merged `vector_*` on `:9090/metrics` |
+| Repo | [hyperi-io/dfe-transform-vector][repo] |
+| Code | `src/vector/`, `src/health.rs`, `src/metrics/` |
+| Image | `ghcr.io/hyperi-io/dfe-transform-vector` |
+| Vector release | Baked in, `VECTOR_VERSION` in `src/deployment.rs` |
+| Config reference | [config.example.yaml](../config.example.yaml) |
+| Config keys | `vector`, `metrics`, `source.acknowledgements` |
+| Ops port 9090 | `/livez`, `/readyz`, `/metrics`, `/scaling/pressure` |
+| Vector exporter | `127.0.0.1:9598`, loopback only |
+| Metrics | Listed under [Key metrics](#key-metrics) |
 
 Vector is `Running` once it is alive 500 ms after spawn. An exit nobody asked for is a crash, followed by a restart after the backoff.
 
@@ -73,6 +77,8 @@ On a version mismatch `strict` and `warn` emit a security data-quality event, an
 
 ## Interfaces
 
+What each path returns:
+
 | Path | Answers |
 |---|---|
 | `/livez` | 200 whenever the ops listener answers |
@@ -80,13 +86,15 @@ On a version mismatch `strict` and `warn` emit a security data-quality event, an
 | `/metrics` | The supervisor's metrics and every merged `vector_*` |
 | `/scaling/pressure` | scalo's scaling pressure |
 
-All of them are on `metrics.address`, 9090 by default. `/readyz` answers 503 `{"status":"starting"}` until the runtime hands the service over. A bus config with no topics then idles: 200, `pipeline_idle` 1, no Vector, until the config file names a topic. Once running, it answers 503 unless the lifecycle is `Running` or `Reloading`, and when the sink has held or refused records for `metrics.sink_stall_secs` (60 by default) without delivering any. On direct the bridge's gRPC transports report there as well. `Reloading` is entered only from `Running`, so a change landing mid crash-backoff cannot turn it to 200.
+All of them are on `metrics.address`, 9090 by default. `/readyz` answers 503 `{"status":"starting"}` until the runtime hands the service over. A bus config with no topics then idles: 200, `pipeline_idle` 1, no Vector, until the config file names a topic. Once running, it answers 503 unless the lifecycle is `Running` or `Reloading`, and when the sink has held or rejected records for `metrics.sink_stall_secs` (60 by default) without delivering any. On direct the bridge's gRPC transports report there as well. `Reloading` is entered only from `Running`, so a change landing mid crash-backoff can't turn it to 200.
 
 ## Scaling and failure
 
 With `source.acknowledgements.enabled`, the default, delivery is at-least-once on both transports. On bus the sink's acknowledgements hold Vector's source offsets until delivery, so a crash redelivers from the last committed offset. On direct a push is answered once the next hop has it. With acknowledgements off, both answer at receipt.
 
-A record that fails a transform, is over the next stage's message-size ceiling, or on direct isn't JSON, is a dead letter ([what doesn't become one](architecture.md#design-considerations)). On direct it goes to scalo's file DLQ, NDJSON under `/var/spool/scalo/dlq` on the contract's `dlq` writable path. On bus it goes to `sink.dlq_topic` (see [Config engine](internals.md#interfaces)), counted in `vector_component_sent_events_total{component_id="dfe_dlq_sink"}` and in no drop counter. With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`. A record Vector or a broker rejects for good is dropped and counted under `reason="rejected"`, whatever `dlq` says. When no enabled DLQ backend can start, such as a file DLQ with no writable directory off the image, a direct run logs `DLQ enabled but no backend started` and leaves dead letters unacknowledged at their source. Point `dlq.file.path` at a directory you can write.
+A record that fails a transform, is over the next stage's message-size ceiling, or on direct isn't JSON, is a dead letter ([what doesn't become one](architecture.md#dead-letters)). On direct it goes to scalo's file DLQ, NDJSON under `/var/spool/scalo/dlq` on the contract's `dlq` writable path. So do a record nested too deep for Vector to decode, a run Vector's source rejects for good and a record the next stage dead-letters. On bus it goes to `sink.dlq_topic` (see [Config engine](internals.md#interfaces)), counted in `vector_component_sent_events_total{component_id="dfe_dlq_sink"}` and in no drop counter.
+
+With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, and the other three direct cases above under `reason="rejected"`. A record a Vector sink or a broker rejects for good is dropped and counted under `rejected` whatever `dlq` says. When no enabled DLQ backend can start, such as a file DLQ with no writable directory off the image, a direct run logs `DLQ enabled but no backend started` and leaves dead letters unacknowledged at their source. Point `dlq.file.path` at a directory you can write.
 
 On bus Vector holds the records, bounded by its `buffer` settings and the container's memory limit.
 
@@ -102,16 +110,24 @@ Metric names are bare unless `metrics.namespace` is set, and `dfe-transform-vect
 - `transform_vector_scrape_failures_total` and `transform_vector_sink_errors_total`.
 - The record counters below, derived from Vector's component counters, since Vector and not the supervisor owns the Kafka client.
 
-| Supervisor metric | Vector counter it reads |
-|---|---|
-| `records_received_total` | `vector_component_received_events_total{component_id="dfe_source"}` |
-| `records_processed_total`, `records_delivered_total` | `vector_component_sent_events_total{component_id="dfe_sink"}`, less the failed records direct carries back (`vector_component_received_events_total{component_id="dfe_failed_return"}`) |
-| `records_filtered_total` | `vector_component_discarded_events_total{component_id="dfe_failed"}`, the VRL aborts |
-| `records_error_total` | `vector_component_discarded_events_total` on `dfe_sink`, `dfe_size_cap` and `dfe_dlq_sink` |
-| `transform_vector_sink_errors_total` | `vector_component_errors_total{component_id="dfe_sink"}` |
-| `pipeline_dead_letters_dropped_total{reason="too_large"}` | the growth of `vector_component_discarded_events_total` on `dfe_size_cap` |
-| Dead letters held by the DLQ topic, with no supervisor counter of their own | `vector_component_sent_events_total{component_id="dfe_dlq_sink"}`, merged with the other `vector_*` series |
-| `pipeline_dead_letters_dropped_total{reason="rejected"}` | the growth of `vector_component_discarded_events_total` on `dfe_sink` and `dfe_dlq_sink` |
+Each supervisor metric reads one Vector counter on the components named. `received`, `sent` and `discarded` are `vector_component_<name>_events_total`, and `errors` is `vector_component_errors_total`.
+
+| Supervisor metric | Counter | `component_id` |
+|---|---|---|
+| `records_received_total` | received | `dfe_source` |
+| `records_processed_total` | sent | `dfe_sink` |
+| `records_delivered_total` | sent | `dfe_sink` |
+| `records_filtered_total` | discarded | `dfe_failed` |
+| `records_error_total` | discarded | `dfe_sink`, `dfe_size_cap`, `dfe_dlq_sink` |
+| `transform_vector_sink_errors_total` | errors | `dfe_sink` |
+| `pipeline_dead_letters_dropped_total{reason="too_large"}` | discarded | `dfe_size_cap` |
+| `pipeline_dead_letters_dropped_total{reason="rejected"}` | discarded | `dfe_sink`, `dfe_dlq_sink` |
+| Dead letters on the DLQ topic | sent | `dfe_dlq_sink` |
+
+- `records_processed_total` and `records_delivered_total` subtract the failed records direct carries back, the `received` count on `dfe_failed_return`.
+- `records_filtered_total` is the VRL aborts.
+- The two `pipeline_dead_letters_dropped_total` series grow by what their counter grows.
+- Dead letters on the DLQ topic have no supervisor counter of their own. The Vector series is merged with the other `vector_*` series.
 
 The scrape reads Vector's exporter on scalo's metrics interval and re-registers every sample. A failed scrape is not fatal: it counts `transform_vector_scrape_failures_total`, warns at most once every five minutes, and leaves readiness as it was. A response over 4 MiB is a failed scrape, not a partial merge. A counter is set with `absolute` and carried across Vector restarts: a total that falls is a restarted Vector, and the old count becomes a base. A histogram arrives pre-aggregated, so each `_bucket` registers as a counter with its `le` label. A gauge Vector stops reporting is zeroed after `metrics.vector_metrics_expiry_ticks` scrapes, a counter is forgotten after 240, and at most 50,000 series merge.
 
@@ -129,3 +145,5 @@ CPU is not part of it, so a pod that is compiling VRL with nothing waiting reads
 - [Config engine](internals.md), what Vector is started on
 - [Direct transport](direct-transport.md), the bridge on the direct path
 - [librdkafka.md](librdkafka.md), the Kafka client Vector runs on the bus
+
+[repo]: https://github.com/hyperi-io/dfe-transform-vector

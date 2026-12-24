@@ -7,25 +7,34 @@ On the bus transport Vector owns the Kafka clients, and the supervisor writes th
 Three layers merge into `librdkafka_options`, highest last:
 
 | Layer | Source | Who manages it |
-|-------|--------|----------------|
-| 1. Baseline profile | `consumer.production` or `producer.production` in the central file when it defines that profile, else scalo's `CONSUMER_PRODUCTION` or `PRODUCER_PRODUCTION` | Platform operator, or scalo |
+|---|---|---|
+| 1. Baseline profile | The central file, else scalo's constants | Platform operator, or scalo |
 | 2. Service overrides | Hardcoded in `src/config/generate.rs` | This repo |
 | 3. Per-instance options | `source.librdkafka_options`, `sink.librdkafka_options` | Whoever writes the config |
 
-Layer 1 is one layer, not two. A profile in the central file REPLACES the matching scalo constant set outright, so a central `producer.production` that names only `linger.ms` ships only `linger.ms`, and every other baseline setting reverts to what Vector writes itself, below, or else librdkafka's default. Layer 2 sits on whichever source won, so a central setting cannot undo a service override: `queue.buffering.max.kbytes` set centrally takes no effect here.
+Layer 1 is one layer, not two: `consumer.production` or `producer.production` in the central file when it defines that profile, else scalo's `CONSUMER_PRODUCTION` or `PRODUCER_PRODUCTION`. A profile in the central file REPLACES the matching scalo constant set outright, so a central `producer.production` that names only `linger.ms` ships only `linger.ms`, and every other baseline setting reverts to what Vector writes itself, below, or else librdkafka's default. Layer 2 sits on whichever source won, so a central setting can't undo a service override: `queue.buffering.max.kbytes` set centrally takes no effect here.
 
 Vector applies `librdkafka_options` over the settings it writes itself from the source and sink fields, so every layer above outranks those:
 
-| librdkafka key | Written by Vector from |
+| librdkafka key | Vector writes from |
 |---|---|
-| `session.timeout.ms`, `auto.commit.interval.ms`, `auto.offset.reset` | `source.session_timeout_ms` (30000), `source.commit_interval_ms` (5000), `source.auto_offset_reset` (`largest`) |
-| `enable.auto.commit`, `enable.auto.offset.store`, `statistics.interval.ms` | Vector's kafka source code, as `true`, `false` and `1000` |
-| `message.timeout.ms`, `socket.timeout.ms` | `sink.message_timeout_ms` (0, no limit), `sink.socket_timeout_ms` (60000) |
-| `queue.buffering.max.ms`, `batch.num.messages`, `batch.size` | `sink.batch.timeout_secs`, `.max_events` and, where set, `.max_bytes` |
+| `session.timeout.ms` | `source.session_timeout_ms` (30000) |
+| `auto.commit.interval.ms` | `source.commit_interval_ms` (5000) |
+| `auto.offset.reset` | `source.auto_offset_reset` (`largest`) |
+| `enable.auto.commit` | Vector's kafka source code, as `true` |
+| `enable.auto.offset.store` | Vector's kafka source code, as `false` |
+| `statistics.interval.ms` | Vector's kafka source code, as `1000` |
+| `message.timeout.ms` | `sink.message_timeout_ms` (0, no limit) |
+| `socket.timeout.ms` | `sink.socket_timeout_ms` (60000) |
+| `queue.buffering.max.ms` | `sink.batch.timeout_secs` |
+| `batch.num.messages` | `sink.batch.max_events` |
+| `batch.size` | `sink.batch.max_bytes`, where set |
 
 `linger.ms` is librdkafka's other name for `queue.buffering.max.ms`, and a client built from both takes whichever its hash map applied last. Vector always writes `sink.batch.timeout_secs` as `queue.buffering.max.ms`, so the supervisor moves a batching delay that a layer names into `batch.timeout_secs` and leaves both spellings out of `librdkafka_options`. A layer that names either spelling replaces the other spelling from every layer below it, and within one layer the spelling that sorts last wins. A layer therefore outranks `sink.batch.timeout_secs`. The production profile names `linger.ms`, so on the bus transport `timeout_secs` has no effect until a central profile drops that key, and the supervisor logs a warning when `timeout_secs` is not 1 and a layer overrides it.
 
-A few keys are derived from the big dials and written after the merge, so `librdkafka_options` cannot reach them:
+## Derived keys
+
+A few keys are derived from the big dials and written after the merge, so `librdkafka_options` can't reach them:
 
 | Key | Owned by | Written when |
 |---|---|---|
@@ -62,26 +71,42 @@ Add a central `producer.production` naming only `linger.ms: "50"` and `socket.na
 
 This app reads `CONSUMER_PRODUCTION` for the source and `PRODUCER_PRODUCTION` for the sink, and no other profile. The librdkafka defaults below are those of the librdkafka release Vector bundles.
 
-| Consumer setting | Value | librdkafka default | Justification |
-|---------|-------|--------------------|---------------|
-| `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | KIP-429: incremental rebalances avoid stop-the-world pauses. Partitions stay assigned during rebalance -- only moving partitions are revoked. |
-| `fetch.min.bytes` | `1048576` (1 MiB) | `1` | Batch fetches for throughput. Broker waits until 1 MiB of data is available before responding, reducing fetch round-trips. |
-| `fetch.wait.max.ms` | `100` | `500` | Upper bound on fetch latency when the `fetch.min.bytes` threshold isn't met. Prevents 500 ms stalls on low-volume topics. |
-| `queued.min.messages` | `20000` | `100000` | Pre-fetch queue depth, large enough for batching and small enough to bound memory and rebalance lag. |
-| `enable.auto.commit` | `false` | `true` | Suits a service that commits by hand after processing. This app overrides it back to `true` -- see Service overrides. |
-| `statistics.interval.ms` | `1000` | `0` (disabled) | librdkafka internal metrics at 1-second granularity. |
+The consumer profile:
 
-| Producer setting | Value | librdkafka default | Justification |
-|---------|-------|--------------------|---------------|
-| `linger.ms` | `20` | `5` | scalo's `throughput` sizing, as every scalo producer batches. This is the delay the sink uses, in place of `sink.batch.timeout_secs`. See Layers. |
-| `compression.type` | `zstd` | `none` | scalo's codec on every sizing profile. `sink.compression` replaces it on every sink. |
-| `socket.nagle.disable` | `true` | `true` | librdkafka's default as well. The profile states it. |
-| `statistics.interval.ms` | `1000` | `0` | librdkafka metrics. |
+| Consumer setting | Value | librdkafka default |
+|---|---|---|
+| `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` |
+| `fetch.min.bytes` | `1048576` (1 MiB) | `1` |
+| `fetch.wait.max.ms` | `100` | `500` |
+| `queued.min.messages` | `20000` | `100000` |
+| `enable.auto.commit` | `false` | `true` |
+| `statistics.interval.ms` | `1000` | `0` (disabled) |
+
+- `partition.assignment.strategy`: KIP-429 incremental rebalances avoid stop-the-world pauses. Partitions stay assigned during rebalance -- only moving partitions are revoked.
+- `fetch.min.bytes`: batch fetches for throughput. The broker waits until 1 MiB of data is available before responding, reducing fetch round-trips.
+- `fetch.wait.max.ms`: upper bound on fetch latency when the `fetch.min.bytes` threshold isn't met. Prevents 500 ms stalls on low-volume topics.
+- `queued.min.messages`: pre-fetch queue depth, large enough for batching and small enough to bound memory and rebalance lag.
+- `enable.auto.commit`: suits a service that commits by hand after processing. This app overrides it back to `true` -- see [Service overrides](#service-overrides).
+- `statistics.interval.ms`: librdkafka internal metrics at 1-second granularity.
+
+The producer profile:
+
+| Producer setting | Value | librdkafka default |
+|---|---|---|
+| `linger.ms` | `20` | `5` |
+| `compression.type` | `zstd` | `none` |
+| `socket.nagle.disable` | `true` | `true` |
+| `statistics.interval.ms` | `1000` | `0` |
+
+- `linger.ms`: scalo's `throughput` sizing, as every scalo producer batches. This is the delay the sink uses, in place of `sink.batch.timeout_secs`. See [Layers](#layers).
+- `compression.type`: scalo's codec on every sizing profile. `sink.compression` replaces it on every sink.
+- `socket.nagle.disable`: librdkafka's default as well. The profile states it.
+- `statistics.interval.ms`: librdkafka metrics.
 
 Left at librdkafka's default, unless a layer or a Vector field above writes them:
 
 | Setting | Default |
-|---------|---------|
+|---|---|
 | `queued.max.messages.kbytes` | `65536` (64 MiB) |
 | `socket.receive.buffer.bytes` | `0` (OS default) |
 | `heartbeat.interval.ms` | `3000` |
@@ -92,12 +117,19 @@ Left at librdkafka's default, unless a layer or a Vector field above writes them
 
 ## Service overrides
 
-| Setting | Side | Value | Reason |
-|---------|------|-------|--------|
-| `queue.buffering.max.kbytes` | producer | `262144` (256 MiB) | librdkafka's default 1 GiB producer queue is too large for a transform-vector pod. |
-| `enable.idempotence` | producer | `true` | The sink retries without limit, and a retry on a non-idempotent producer can reorder and duplicate records within a partition. |
-| `enable.auto.commit` | consumer | `true` | Vector's kafka source stores offsets on delivery and leaves the periodic flush to librdkafka's commit timer, which the baseline's `false` never arms. Vector still commits on rebalance and clean shutdown, so the baseline left reported lag stuck between those points rather than losing offsets. |
-| `message.max.bytes` | producer | `16777216` (16 MiB), scalo's `MESSAGE_MAX_BYTES` | The record ceiling every other stage's producer and every topic scalo creates accept, where librdkafka's default of `1000000` rejects a larger record. Written only where neither layer 1 nor `sink.librdkafka_options` sets the key. The size cap in front of the sink reads the same value. |
+Layer 2, and the record ceiling written when no layer sets it:
+
+| Setting | Side | Value |
+|---|---|---|
+| `queue.buffering.max.kbytes` | producer | `262144` (256 MiB) |
+| `enable.idempotence` | producer | `true` |
+| `enable.auto.commit` | consumer | `true` |
+| `message.max.bytes` | producer | `16777216` (16 MiB), scalo's `MESSAGE_MAX_BYTES` |
+
+- `queue.buffering.max.kbytes`: librdkafka's default 1 GiB producer queue is too large for a transform-vector pod.
+- `enable.idempotence`: the sink retries without limit, and a retry on a non-idempotent producer can reorder and duplicate records within a partition.
+- `enable.auto.commit`: Vector's kafka source stores offsets on delivery and leaves the periodic flush to librdkafka's commit timer, which the baseline's `false` never arms. Vector still commits on rebalance and clean shutdown, so the baseline left reported lag stuck between those points rather than losing offsets.
+- `message.max.bytes`: the record ceiling every other stage's producer and every topic scalo creates accept, where librdkafka's default of `1000000` rejects a larger record. Written only where neither layer 1 nor `sink.librdkafka_options` sets the key. The size cap in front of the sink reads the same value.
 
 ## Central config file
 

@@ -43,6 +43,9 @@ customConfig:
 
 After, dfe-transform-vector's `dfe-transform-vector-syslog.yaml`:
 
+<details>
+<summary>dfe-transform-vector-syslog.yaml</summary>
+
 ```yaml
 resources:
   requests:
@@ -92,6 +95,8 @@ keda:
   maxReplicaCount: 20
 ```
 
+</details>
+
 Key differences:
 
 - No inline VRL. Transforms are YAML files the app loads from `config.transforms.dir`, or lists in `config.transforms.files`. The chart's ConfigMap mounts over `/etc/dfe-transform-vector/` and hides the image's `transforms` directory there. Deliver transforms with a `fileSets` entry, bake them into an image outside `/etc/dfe-transform-vector/` and point `transforms.dir` there, or set `configMount.subPath`.
@@ -103,17 +108,19 @@ Key differences:
 
 The chart creates no Secret, so the Kafka SASL secret comes from wherever your deployment supplies it. Node placement moves across through the chart's `nodeSelector` and `tolerations`.
 
+What changes, element by element:
+
 | Element | Before | After |
-|---------|--------|-------|
-| Chart source | `helm.vector.dev` | The thin chart each `dfe-transform-vector` release publishes, on scalo-service |
+|---|---|---|
+| Chart source | `helm.vector.dev` | A thin chart from each release, on scalo-service |
 | Image | `timberio/vector` | `ghcr.io/hyperi-io/dfe-transform-vector` |
 | Workload type | StatefulSet, the `Aggregator` role | Deployment |
 | Health endpoint | `/health` on Vector's API, 8686 by default | `/livez`, `/readyz` on 9090, beside `/metrics` |
 | Metrics | Vector's exporter | The app's and Vector's, merged on 9090 |
 | Config format | Full Vector YAML (`customConfig`) | Big-dial config (source/sink/transforms) |
-| Transform delivery | Inline VRL in `customConfig` | YAML files in `transforms.dir`, from a `fileSets` entry or an image path outside the config directory |
+| Transform delivery | Inline VRL in `customConfig` | YAML files in `transforms.dir`, delivered as above |
 | DAG wiring | Manual (inline in values) | Auto-wired by the app |
-| Reload | Vector's `--watch-config`, where the args set it | A transform file changed in place reloads. A chart change rolls the pods |
+| Reload | Vector's `--watch-config`, where the args set it | In-place file edits reload, chart changes roll pods |
 | Crash recovery | K8s pod restart only | The app restarts Vector with backoff, inside the pod |
 
 ## Cutover procedure
