@@ -187,8 +187,7 @@ fn entry_program(config: &Config) -> String {
          .attempts = 0\n\
          .destination = destination\n\
          if whole {{\n  ._json = record\n}} else {{\n  \
-         end = if whole {{ original }} else {{ {cap} - header_bytes }}\n  \
-         ._raw = encode_base64(slice!(body, 0, end))\n  \
+         ._raw = encode_base64(slice!(body, 0, {cap} - header_bytes))\n  \
          ._raw_encoding = \"base64\"\n}}\n\
          if !whole {{\n  .truncated = true\n  .original_bytes = original\n}}\n\
          if length(header_dropped) > 0 {{\n  .header_dropped = header_dropped\n}}\n",
