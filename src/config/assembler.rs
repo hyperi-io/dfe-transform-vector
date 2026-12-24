@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::{debug, info};
 
+use super::failed::{self, FailedRoute};
 use super::generate::{
     generate_global_yaml, generate_observability_yaml, generate_sink_yaml, generate_source_yaml,
 };
@@ -87,7 +88,7 @@ pub fn assemble_for(config: &Config, output_dir: &Path, published: &Path) -> Res
     write_yaml(output_dir, "00_source.yaml", &source_yaml)?;
 
     // Load user transform files
-    let transforms = load_transforms(&config.transforms)?;
+    let mut transforms = load_transforms(&config.transforms)?;
     let data_dir = Path::new(&config.transforms.data_dir);
     let credentials = credential_paths(config, published, output_dir);
     for lt in &transforms {
@@ -101,17 +102,24 @@ pub fn assemble_for(config: &Config, output_dir: &Path, published: &Path) -> Res
     validate_dag(&wiring)?;
     debug!("DAG validation passed");
 
+    let failures = if config.dlq.0.enabled {
+        failed::route(config, &mut transforms, &wiring)
+    } else {
+        FailedRoute::default()
+    };
+
     // Write transform files to subdirectory (with auto-wired inputs injected)
     write_transforms(output_dir, &transforms, &wiring)?;
 
     // Generate sink YAML with wired inputs
-    let sink_yaml = generate_sink_yaml(
+    let mut sink_yaml = generate_sink_yaml(
         &config.sink,
         &config.bridge,
         &wiring.sink_inputs,
         config.source.acknowledgements.enabled,
         &config.dlq.0,
     );
+    failures.apply(&mut sink_yaml);
     write_yaml(output_dir, "90_sink.yaml", &sink_yaml)?;
 
     // Generate observability YAML

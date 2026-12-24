@@ -40,6 +40,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use super::{TOO_LARGE, WrapperMetrics, count_dropped_dead_letters};
+use crate::config::failed::{FAILED_FILTER_LABEL, FAILED_RETURN_LABEL};
 use crate::config::generate::{DLQ_SINK_LABEL, SINK_LABEL, SIZE_CAP_LABEL, SOURCE_LABEL};
 
 /// Vector's per-component counter of events read in.
@@ -118,27 +119,38 @@ pub struct Derived {
     /// `vector_component_discarded_events_total` on the size cap: records over
     /// the producer's ceiling, dropped there while `dlq.enabled` is false.
     pub oversize: f64,
-    /// `vector_component_sent_events_total` on the dead letter sink: records
-    /// over the producer's ceiling that the DLQ topic holds.
+    /// `vector_component_sent_events_total` on the dead letter sink: the dead
+    /// letters the DLQ topic holds.
     pub dead_lettered: f64,
     /// `vector_component_discarded_events_total` on the dead letter sink:
     /// dead letters the broker refused for good.
     pub dlq_discarded: f64,
+    /// `vector_component_received_events_total` on the direct transport's
+    /// return remap: failed records the sink carries back to the DLQ.
+    pub returned: f64,
+    /// `vector_component_discarded_events_total` on the failed-record filter:
+    /// records a transform aborted.
+    pub aborted: f64,
 }
 
 impl Derived {
-    /// Records over the producer's ceiling that were lost: dropped by the size
-    /// cap, or refused by the dead letter sink.
+    /// Records a broker refused for good, on the sink or the dead letter sink.
     #[must_use]
-    pub fn too_large_lost(&self) -> f64 {
-        self.oversize + self.dlq_discarded
+    pub fn refused(&self) -> f64 {
+        self.sink_discarded + self.dlq_discarded
     }
 
-    /// Records the pipeline lost after taking them in: rejected by the sink,
-    /// or over the ceiling and not dead-lettered.
+    /// Records the pipeline lost after taking them in: refused by a broker, or
+    /// over the ceiling and not dead-lettered.
     #[must_use]
     pub fn rejected(&self) -> f64 {
-        self.sink_discarded + self.too_large_lost()
+        self.refused() + self.oversize
+    }
+
+    /// Records the sink delivered to the next stage.
+    #[must_use]
+    pub fn delivered(&self) -> f64 {
+        (self.sent - self.returned).max(0.0)
     }
 
     /// Records the sink has taken on and neither delivered nor dropped.
@@ -365,6 +377,8 @@ pub struct LifetimeTotals {
     oversize: Rebased,
     dead_lettered: Rebased,
     dlq_discarded: Rebased,
+    returned: Rebased,
+    aborted: Rebased,
 }
 
 impl LifetimeTotals {
@@ -379,6 +393,8 @@ impl LifetimeTotals {
             &mut self.oversize,
             &mut self.dead_lettered,
             &mut self.dlq_discarded,
+            &mut self.returned,
+            &mut self.aborted,
         ] {
             total.restart();
         }
@@ -395,6 +411,8 @@ impl LifetimeTotals {
             oversize: self.oversize.lifetime(derived.oversize),
             dead_lettered: self.dead_lettered.lifetime(derived.dead_lettered),
             dlq_discarded: self.dlq_discarded.lifetime(derived.dlq_discarded),
+            returned: self.returned.lifetime(derived.returned),
+            aborted: self.aborted.lifetime(derived.aborted),
         }
     }
 }
@@ -494,6 +512,8 @@ impl ExpositionMerger {
                     (VECTOR_DISCARDED, Some(SIZE_CAP_LABEL)) => derived.oversize += v,
                     (VECTOR_SENT, Some(DLQ_SINK_LABEL)) => derived.dead_lettered += v,
                     (VECTOR_DISCARDED, Some(DLQ_SINK_LABEL)) => derived.dlq_discarded += v,
+                    (VECTOR_RECEIVED, Some(FAILED_RETURN_LABEL)) => derived.returned += v,
+                    (VECTOR_DISCARDED, Some(FAILED_FILTER_LABEL)) => derived.aborted += v,
                     _ => {}
                 }
             }
@@ -677,10 +697,12 @@ pub fn apply_derived(metrics: &WrapperMetrics, derived: &Derived) {
         .app
         .records_received
         .absolute(to_u64(derived.received));
-    metrics.app.records_processed.absolute(to_u64(derived.sent));
+    let delivered = to_u64(derived.delivered());
+    metrics.app.records_processed.absolute(delivered);
     // The platform's sink-side counter is the same number by another name and
     // reads 0 without this. ServiceMetrics only exposes an increment.
-    metrics::counter!("records_delivered_total").absolute(to_u64(derived.sent));
+    metrics::counter!("records_delivered_total").absolute(delivered);
+    metrics::counter!("records_filtered_total").absolute(to_u64(derived.aborted));
     // A record Vector rejected, or that went over the ceiling and no DLQ holds,
     // is gone, so it counts where every other app counts a lost record.
     metrics
@@ -709,26 +731,25 @@ pub struct DeadLetterDrops {
 }
 
 impl DeadLetterDrops {
-    /// Records over the producer's ceiling that were lost, under
-    /// `reason="too_large"`: dropped by the size cap while `dlq.enabled` is
-    /// false, or refused by the dead letter sink.
+    /// Records over the producer's ceiling that the size cap dropped, while
+    /// `dlq.enabled` is false, under `reason="too_large"`.
     #[must_use]
     pub fn too_large() -> Self {
         Self {
             reason: TOO_LARGE,
-            total: Derived::too_large_lost,
+            total: |d| d.oversize,
             seen: 0.0,
         }
     }
 
-    /// The sink's drops, records the broker refused for good -- an unknown
-    /// topic, a failed authorisation, an invalid record -- under
+    /// Records the broker refused for good on the sink or the dead letter sink
+    /// -- an unknown topic, a failed authorisation, an invalid record -- under
     /// `reason="rejected"`.
     #[must_use]
     pub fn rejected() -> Self {
         Self {
             reason: DEAD_LETTER_REJECTED,
-            total: |d| d.sink_discarded,
+            total: Derived::refused,
             seen: 0.0,
         }
     }
@@ -1056,28 +1077,34 @@ vector_component_errors_total{component_id=\"dfe_sink\",error_type=\"request_fai
         assert_eq!(derived.outstanding(), 6.0);
     }
 
-    /// A record over the ceiling that the DLQ topic holds is a dead letter, not
-    /// a loss. Only the dead letter sink's own refusals, and the size cap's
-    /// drops while `dlq.enabled` is false, count as lost.
+    /// A record the DLQ topic holds is a dead letter, not a loss. Only the
+    /// brokers' refusals, and the size cap's drops while `dlq.enabled` is
+    /// false, count as lost. An abort is filtered, and a record handed back to
+    /// the bridge is not a delivery.
     #[test]
-    fn dead_letters_are_counted_apart_from_the_records_lost_over_the_ceiling() {
+    fn dead_letters_and_aborts_are_counted_apart_from_the_records_lost() {
         let text = "\
 # TYPE vector_component_sent_events_total counter
 vector_component_sent_events_total{component_id=\"dfe_dlq_sink\",component_kind=\"sink\"} 5
+vector_component_sent_events_total{component_id=\"dfe_sink\",component_kind=\"sink\"} 10
+# TYPE vector_component_received_events_total counter
+vector_component_received_events_total{component_id=\"dfe_failed_return\"} 3
 # TYPE vector_component_discarded_events_total counter
 vector_component_discarded_events_total{component_id=\"dfe_dlq_sink\",intentional=\"false\"} 2
 vector_component_discarded_events_total{component_id=\"dfe_sink\",intentional=\"false\"} 4
 vector_component_discarded_events_total{component_id=\"dfe_size_cap\",intentional=\"true\"} 1
+vector_component_discarded_events_total{component_id=\"dfe_failed\",intentional=\"true\"} 6
 ";
         let derived = ExpositionMerger::default().merge(text);
         assert_eq!(derived.dead_lettered, 5.0);
-        assert_eq!(derived.dlq_discarded, 2.0);
-        assert_eq!(derived.too_large_lost(), 3.0);
+        assert_eq!(derived.refused(), 6.0);
         assert_eq!(
             derived.rejected(),
             7.0,
-            "the five dead letters are held, not lost"
+            "the dead letters are held and the aborts intended, so neither is lost"
         );
+        assert_eq!(derived.aborted, 6.0);
+        assert_eq!(derived.delivered(), 7.0);
     }
 
     /// The size cap's running total reaches scalo's drop counter once: each

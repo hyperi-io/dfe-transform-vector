@@ -211,7 +211,7 @@ You write the `transforms:` and `enrichment_tables:` blocks. The supervisor gene
 |---|---|---|
 | Kafka | The bus transport, read and written by Vector | Any broker `source.brokers` and `sink.brokers` reach. Direct needs none |
 | A DFE service over gRPC | The direct sink, `http://dfe-loader:6000` by default | Any stage running a Push listener |
-| Dead-letter queue | Records over the next hop's size ceiling | `dfe_transform_dlq` on the bus, a file spool on direct |
+| Dead-letter queue | Records that fail a transform, records over the next hop's size ceiling, and on direct records that aren't JSON | `dfe_transform_dlq` on the bus, a file spool on direct |
 | dfe-engine | Writing a deployment per source config | dfe-infra's `apps.yaml` declares the app, so the engine has no code for it |
 
 ## Deployment variants
@@ -230,6 +230,16 @@ The chart mounts the config and transform files, and an edit to either rolls the
 **Security.** Vector runs whatever a transform file declares, with read access to the Kafka credentials. So a transform file may declare `transforms` (never `lua`) and `enrichment_tables` alone, and a table must resolve inside `transforms.data_dir` and outside every credential path. A transform can't read a file, reach the network or inflate a record: no transform may set `file` or `files`, and the VRL host, network, file and decompression functions are refused before Vector sees them. A failed validate is logged as the components and error codes alone, never the source Vector quotes. Credentials reach Vector as `SECRET[...]` file references, never as values in its config. Vector runs without the `DFE_TRANSFORM_VECTOR_*` variables.
 
 **Reliability.** Delivery is at least once on both transports. A crashed Vector restarts on an exponential backoff capped at a minute, with no crash limit. A failed bridge leg stops the process, because its senders would otherwise retry forever against a live pod.
+
+**Dead letters.** With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. A VRL `abort` is counted in `records_filtered_total`. These don't get there:
+
+- A record on bus that isn't JSON. Vector's source drops it and counts it on `vector_component_errors_total{component_id="dfe_source",error_code="decoder_deserialize"}`.
+- A record a sink refuses for a reason other than size, such as an unknown topic, a denied write or an invalid record. Vector can't reroute what a sink refuses, so it is dropped and its offset committed. Alarm on `pipeline_dead_letters_dropped_total{reason="rejected"}`.
+- A dead letter the DLQ topic refuses for good. Later offsets are committed past it, and it counts under `rejected` too.
+- A record a `filter` or `route` condition errors on. Vector reads the condition as false.
+- A failure in a `remap` that sets `drop_on_error: false` or `reroute_dropped: false`, or whose `dropped` output your own transform reads. It does what you wrote.
+
+With `dlq.enabled: false` nothing is dead-lettered: an errored record is passed on unchanged, and one that isn't JSON is wrapped as a `message` on direct.
 
 **Operations.** `/readyz` means Vector survived 500 ms after spawn and its sink isn't stalled. A pod with an unreachable broker and nothing held stays Ready. Vector's exporter on 9598 is a loopback debug surface, and 9090 is the scrape target.
 

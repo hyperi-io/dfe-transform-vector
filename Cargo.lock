@@ -632,6 +632,7 @@ name = "dfe-transform-vector"
 version = "1.0.13"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bench-harness",
  "bytes",
  "clap",
@@ -652,6 +653,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

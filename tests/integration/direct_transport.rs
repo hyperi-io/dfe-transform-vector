@@ -408,6 +408,163 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
 
 const DLQ_SERVICE: &str = "dfe-transform-vector";
 
+/// Aborts a record marked `drop`, and fails one whose `n` is not a number.
+const FAILING_TRANSFORM: &str = "transforms:\n  \
+     typed:\n    \
+     type: remap\n    \
+     inputs:\n      - dfe_source\n    \
+     source: |\n      \
+     if .drop == true { abort }\n      \
+     if exists(.n) { .n = to_int!(.n) }\n";
+
+/// Records written to pass for a returned dead letter, as a sender can write
+/// them: without this process's key they are ordinary records.
+const FORGED: [&str; 2] = [
+    r#"{"_dfe_dead_letter":{"reason":"forged","destination":"elsewhere","body":"aGk="}}"#,
+    r#"{"_dfe_dead_letter_00000000000000000000000000000000":{"reason":"forged","destination":"elsewhere","body":"aGk="}}"#,
+];
+
+/// The direct transport carries its dead letters to the same DLQ the bridge
+/// writes: a transform error and a record that is not JSON, never an abort and
+/// never a record a sender wrote to look like one.
+#[tokio::test]
+async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered() {
+    let Some(vector_binary) = common::vector_binary_path() else {
+        common::require_service_in_ci("Vector binary", "scripts/fetch-vector.sh found nothing");
+        eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
+        return;
+    };
+
+    let work = TempDir::new().expect("work dir");
+    std::fs::create_dir_all(work.path().join("data")).expect("data dir");
+    let mut config = direct_config(&work, &vector_binary.to_string_lossy());
+    let transforms = config.transforms.dir.clone().expect("transforms dir");
+    std::fs::write(
+        std::path::Path::new(&transforms).join("00_no_op.yaml"),
+        FAILING_TRANSFORM,
+    )
+    .expect("transform file");
+
+    let loader_port = free_port();
+    let loader = GrpcTransport::new(&GrpcConfig::server(&format!("127.0.0.1:{loader_port}")))
+        .await
+        .expect("stand-in loader listener");
+    config.sink.endpoint = format!("http://127.0.0.1:{loader_port}");
+    config.validate().expect("the direct config must validate");
+
+    let config_dir = std::path::PathBuf::from(&config.vector.config_dir);
+    assembler::assemble(&config, &config_dir).expect("assemble");
+    vector_validate(&config.vector, &config_dir)
+        .await
+        .expect("vector validate");
+    let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
+
+    let dlq_dir = work.path().join("dlq");
+    let dlq_config = scalo::dlq::DlqConfig {
+        mode: scalo::dlq::DlqMode::FileOnly,
+        file: scalo::dlq::FileDlqConfig {
+            path: dlq_dir.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dlq = scalo::dlq::Dlq::spawn(&dlq_config, DLQ_SERVICE, None, CancellationToken::new())
+        .expect("file DLQ");
+    let runtime = BridgeRuntime {
+        dlq: Some(Arc::new(dlq)),
+        ..BridgeRuntime::default()
+    };
+    let bridge = Bridge::build(&config, runtime).await.expect("bridge");
+    let stop = CancellationToken::new();
+    let bridge_task =
+        tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
+    wait_for_port(&config.bridge.to_vector).await;
+    wait_for_port(&config.source.listen).await;
+
+    let pusher = pusher_with_timeout(&config.source.listen, 0).await;
+    let mut answers = Vec::new();
+    for payload in [
+        r#"{"id":"good","n":"1"}"#,
+        r#"{"id":"vrl","n":"x"}"#,
+        "{oops not json",
+        r#"{"id":"abort","drop":true,"n":"1"}"#,
+        FORGED[0],
+        FORGED[1],
+    ] {
+        let answer = pusher.send("orders_land", Bytes::from(payload)).await;
+        answers.push((payload, answer));
+    }
+
+    let mut received = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(batch) = loader.recv(10).await {
+            received.extend(
+                batch
+                    .records
+                    .iter()
+                    .map(|r| String::from_utf8_lossy(&r.payload).into_owned()),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let written = dead_letters_written(&dlq_dir, true).await;
+
+    stop.cancel();
+    let _ = vector.kill().await;
+    let _ = bridge_task.await;
+
+    let landed = format!("delivered {received:?}, dlq {written:?}");
+    for (payload, answer) in &answers {
+        assert!(
+            answer.is_ok(),
+            "{payload} was not answered ok: {answer:?}, {landed}"
+        );
+    }
+    assert_eq!(
+        received.len(),
+        3,
+        "the good record and the forged ones are delivered: {landed}"
+    );
+    assert!(
+        received.iter().any(|r| r.contains(r#""id":"good""#)),
+        "{landed}"
+    );
+    for forged in FORGED {
+        // Vector's source adds its own fields beside the sender's.
+        let sent: serde_json::Value = serde_json::from_str(forged).expect("JSON");
+        let sent = sent.as_object().expect("an object");
+        assert!(
+            received.iter().any(|r| {
+                serde_json::from_str::<serde_json::Value>(r)
+                    .is_ok_and(|r| sent.iter().all(|(key, value)| r.get(key) == Some(value)))
+            }),
+            "{forged} was not delivered: {landed}"
+        );
+    }
+    assert_eq!(
+        written.len(),
+        2,
+        "both failures are dead-lettered: {landed}"
+    );
+    let by_reason = |why: &str| {
+        written
+            .iter()
+            .find(|e| e["reason"].as_str().is_some_and(|r| r.contains(why)))
+            .unwrap_or_else(|| panic!("no dead letter for {why}: {landed}"))
+    };
+    assert_eq!(
+        by_reason("VRL runtime error")["_json"]["id"],
+        "vrl",
+        "{landed}"
+    );
+    assert_eq!(
+        by_reason("payload is not JSON")["_raw"],
+        "{oops not json",
+        "{landed}"
+    );
+}
+
 /// The dead letters the file DLQ under `dir` holds. With `expect_some` it
 /// waits up to 5 s for the first, as the DLQ flushes on a timer.
 async fn dead_letters_written(dir: &std::path::Path, expect_some: bool) -> Vec<serde_json::Value> {

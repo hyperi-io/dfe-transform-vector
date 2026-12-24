@@ -287,19 +287,19 @@ pub struct Config {
     pub scaling: ScalingConfig,
     /// Hot-reload configuration. **Requires restart** (poll interval captured at start).
     pub reload: ReloadConfig,
-    /// Where the direct transport's bridge sends a record the next stage would
-    /// refuse for good, rather than drop it. **Requires restart.**
+    /// Where a record that fails, or that the next stage would refuse for
+    /// good, goes rather than being dropped. **Requires restart.**
     pub dlq: DeadLetterConfig,
 }
 
-/// The bridge's dead-letter queue: scalo's `DlqConfig` as written.
+/// The dead-letter queue: scalo's `DlqConfig` as written.
 ///
-/// The default writes NDJSON files under `/var/spool/scalo/dlq`, which the
-/// deployment contract declares writable. With `enabled: false` such a record
-/// is dropped and counted on `pipeline_dead_letters_dropped_total`. Only the
-/// direct transport's bridge writes through it. On the bus a record over the
-/// sink's size ceiling goes to `sink.dlq_topic`, and only `enabled` and
-/// `max_payload_bytes` apply.
+/// The direct transport's bridge writes through it, by default to NDJSON files
+/// under `/var/spool/scalo/dlq`, which the deployment contract declares
+/// writable. On the bus Vector writes dead letters to `sink.dlq_topic`, and
+/// only `enabled` and `max_payload_bytes` apply. With `enabled: false` a failed
+/// record is not kept, and an oversize one is dropped and counted on
+/// `pipeline_dead_letters_dropped_total`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct DeadLetterConfig(pub scalo::dlq::DlqConfig);

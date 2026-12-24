@@ -53,6 +53,10 @@
 //! second, refused only once it is sent, is released dropped and counted in
 //! `pipeline_dead_letters_dropped_total`, so it is not resent forever.
 //!
+//! With `dlq.enabled`, two more records go to the DLQ: one that isn't JSON, at
+//! intake, and one a transform errored on, which Vector hands back through its
+//! sink ([`crate::config::failed`]).
+//!
 //! A leg whose pipeline fails stops the service, so the pod restarts rather
 //! than run on with a listener nobody reads.
 //!
@@ -80,10 +84,13 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use scalo::dlq::Dlq;
 use scalo::governor::UnifiedPressure;
 use scalo::memory::MemoryGuard;
+use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::grpc::{GrpcConfig, GrpcToken, GrpcTransport};
 use scalo::transport::hold::{HoldLadder, Rung};
 use scalo::transport::vector_compat::VectorCompatClient;
@@ -96,7 +103,7 @@ use scalo::worker::{AdaptiveWorkerPool, BatchEngine, EngineError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{Config, SinkConfig, SourceConfig};
+use crate::config::{Config, SinkConfig, SourceConfig, failed};
 use crate::{Error, Result};
 
 /// The room the return hold leaves inside the intake hold for Vector's
@@ -169,6 +176,8 @@ struct Inbound {
     upstream: GrpcTransport,
     /// Hands them to Vector's `vector` source.
     to_vector: Arc<VectorCompatClient>,
+    /// Whether a record that isn't JSON is dead-lettered rather than wrapped.
+    dead_letters: bool,
 }
 
 /// The half that carries records OUT of Vector.
@@ -180,6 +189,8 @@ struct Outbound {
     /// Routing key stamped on every outgoing record -- the `<source>_load`
     /// label the next stage picks its table by.
     destination: Arc<str>,
+    /// Whether Vector hands failed records back for the DLQ.
+    dead_letters: bool,
 }
 
 /// The listeners and clients that make up the bridge.
@@ -239,6 +250,7 @@ impl Bridge {
             Some(Inbound {
                 upstream,
                 to_vector: Arc::new(to_vector),
+                dead_letters: config.dlq.0.enabled,
             })
         } else {
             None
@@ -277,6 +289,7 @@ impl Bridge {
                 from_vector,
                 downstream: Arc::new(downstream),
                 destination: Arc::from(config.sink.topic.as_str()),
+                dead_letters: config.dlq.0.enabled,
             })
         } else {
             None
@@ -437,6 +450,7 @@ async fn run_inbound(
     shutdown: CancellationToken,
 ) -> std::result::Result<(), EngineError> {
     let to_vector = &half.to_vector;
+    let dead_letters = half.dead_letters;
     engine
         .pipeline(&half.upstream)
         .listener("inbound")
@@ -455,7 +469,8 @@ async fn run_inbound(
                     // A push that can clear retries the whole batch, so a run
                     // Vector already took is sent again: duplicated, never lost.
                     for run in runs_within(&sizes, VECTOR_PUSH_BYTES) {
-                        let (sent, events) = events_within_depth(&records[run], &refusals);
+                        let (sent, events) =
+                            events_for_vector(&records[run], &refusals, dead_letters);
                         if events.is_empty() {
                             continue;
                         }
@@ -529,6 +544,7 @@ async fn run_outbound(
 ) -> std::result::Result<(), EngineError> {
     let destination = &half.destination;
     let downstream = &half.downstream;
+    let dead_letters = half.dead_letters;
     engine
         .pipeline(&half.from_vector)
         .listener("outbound")
@@ -537,7 +553,18 @@ async fn run_outbound(
         // such a record is counted rather than sent and silently left out.
         .sender(&**downstream)
         .run_with_pieces(
-            |mut batch: WorkBatch<GrpcToken>, _scope: &scalo::worker::BatchScope<'_>| {
+            |mut batch: WorkBatch<GrpcToken>, scope: &scalo::worker::BatchScope<'_>| {
+                if dead_letters {
+                    batch
+                        .records
+                        .retain(|record| match returned_dead_letter(&record.payload) {
+                            Some(entry) => {
+                                scope.dead_letter(entry);
+                                false
+                            }
+                            None => true,
+                        });
+                }
                 // The next stage routes on the record key, and a record that
                 // came back through Vector carries none.
                 for record in &mut batch.records {
@@ -568,6 +595,9 @@ async fn send_to_next_stage(
     records: &[Record],
     refusals: &Refusals,
 ) -> std::result::Result<(), EngineError> {
+    if records.is_empty() {
+        return Ok(());
+    }
     match downstream.send_batch(records).await {
         SendResult::Ok => return Ok(()),
         SendResult::FilteredDlq => {}
@@ -610,22 +640,55 @@ fn refusal(result: SendResult, records: usize) -> EngineError {
 /// that will not parse as a JSON object becomes `{"message": <text>}`, which is
 /// where Vector's own decoders put bytes they cannot read.
 pub fn as_event(payload: &Bytes) -> serde_json::Value {
-    match serde_json::from_slice::<serde_json::Value>(payload) {
-        Ok(value) if value.is_object() => value,
+    event_of(serde_json::from_slice(payload).ok(), payload)
+}
+
+/// [`as_event`] for a payload already parsed.
+fn event_of(parsed: Option<serde_json::Value>, payload: &[u8]) -> serde_json::Value {
+    match parsed {
+        Some(value) if value.is_object() => value,
         _ => serde_json::json!({ "message": String::from_utf8_lossy(payload) }),
     }
 }
 
-/// The records to send and their events, in step. Each record nested too deep
-/// for Vector to decode is handed to `refusals` for the DLQ rather than sent.
-fn events_within_depth<'a>(
+/// The DLQ entry for a failed record Vector handed back, or `None` for a record
+/// to deliver.
+fn returned_dead_letter(payload: &[u8]) -> Option<FilteredDlqEntry> {
+    let letter = failed::returned(payload)?;
+    let body = STANDARD.decode(&letter.body).unwrap_or_else(|e| {
+        warn!(error = %e, "a returned record's body is not base64 -- keeping it as it came back");
+        payload.to_vec()
+    });
+    Some(FilteredDlqEntry {
+        payload: body,
+        key: Some(letter.destination.into()),
+        reason: letter.reason,
+    })
+}
+
+/// The records to send and their events, in step. A record handed to `refusals`
+/// for the DLQ is not sent: one nested too deep for Vector to decode, or, with
+/// `dead_letter_unparsed`, one that isn't JSON.
+fn events_for_vector<'a>(
     records: &'a [Record],
     refusals: &Refusals,
+    dead_letter_unparsed: bool,
 ) -> (Vec<&'a Record>, Vec<serde_json::Value>) {
     let mut sent = Vec::with_capacity(records.len());
     let mut events = Vec::with_capacity(records.len());
     for record in records {
-        let event = as_event(&record.payload);
+        let parsed = serde_json::from_slice::<serde_json::Value>(&record.payload);
+        if let Err(e) = &parsed
+            && dead_letter_unparsed
+            && !record.payload.is_empty()
+        {
+            refusals.dead_letter(
+                record,
+                format!("serialisation error: payload is not JSON: {e}"),
+            );
+            continue;
+        }
+        let event = event_of(parsed.ok(), &record.payload);
         if decodes_within(&event, VECTOR_EVENT_LEVELS) {
             sent.push(record);
             events.push(event);

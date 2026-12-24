@@ -1144,3 +1144,441 @@ async fn run_pipeline_assertions(
 
     Ok(())
 }
+
+// ---- records that fail their transform ----
+
+/// Aborts a record marked `drop`, and fails one whose `n` is not a number.
+const FAILING_TRANSFORM: &str = r#"transforms:
+  typed:
+    type: remap
+    inputs:
+      - dfe_source
+    source: |
+      if .drop == true { abort }
+      .n = to_int!(.n)
+"#;
+
+/// How long a record gets to reach a topic or move the committed offset.
+const SETTLE: Duration = Duration::from_secs(60);
+
+/// The assembled pipeline over three one-partition topics, with Vector running.
+struct FailingRun {
+    fixture: KafkaFixture,
+    source: String,
+    sink: String,
+    dlq: String,
+    group: String,
+    admin: KafkaAdmin,
+    produced: i64,
+    exporter_addr: String,
+    vector: tokio::process::Child,
+    vector_bin: std::path::PathBuf,
+    work: TempDir,
+}
+
+/// Run Vector on the config assembled under `work`.
+fn spawn_assembled(vector_bin: &std::path::Path, work: &std::path::Path) -> tokio::process::Child {
+    Command::new(vector_bin)
+        .arg("--config-dir")
+        .arg(work.join("cfg"))
+        .env("VECTOR_LOG", "warn")
+        .env("VECTOR_DATA_DIR", work.join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn vector")
+}
+
+impl FailingRun {
+    /// `None` where a developer's machine has no Vector binary or no Docker.
+    async fn start(name: &str) -> Option<Self> {
+        let Some(vector_bin) = vector_binary_path() else {
+            crate::common::require_service_in_ci(
+                "Vector binary",
+                "scripts/fetch-vector.sh found nothing",
+            );
+            eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
+            return None;
+        };
+        let Some(fixture) = KafkaFixture::hermetic(name).await else {
+            crate::common::require_service_in_ci("Docker", "the Kafka container did not start");
+            eprintln!("Skipping: no Kafka container (Docker unavailable)");
+            return None;
+        };
+
+        let suffix = unique_suffix();
+        let source = format!("dfe_e2e_{name}_src_{suffix}");
+        let sink = format!("dfe_e2e_{name}_sink_{suffix}");
+        let dlq = format!("dfe_e2e_{name}_dlq_{suffix}");
+        let group = format!("dfe-e2e-{name}-{suffix}");
+
+        let mut admin_cfg = fixture.config.clone();
+        admin_cfg.group = group.clone();
+        let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
+        admin
+            .create_topics(&[(&source, 1, 1), (&sink, 1, 1), (&dlq, 1, 1)])
+            .await
+            .expect("create topics");
+
+        let work = TempDir::new().expect("work dir");
+        let data_dir = work.path().join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let transforms_dir = work.path().join("transforms");
+        fs::create_dir_all(&transforms_dir).expect("transforms dir");
+        fs::write(transforms_dir.join("01_typed.yaml"), FAILING_TRANSFORM)
+            .expect("write the transform");
+        let config_dir = work.path().join("cfg");
+        let exporter_addr = free_loopback_addr();
+        let mut config = config_from_kafka_test_config(
+            &fixture.config,
+            &source,
+            &sink,
+            &group,
+            &transforms_dir.to_string_lossy(),
+            &data_dir.to_string_lossy(),
+            &exporter_addr,
+        );
+        config.vector.binary = vector_bin.to_string_lossy().into_owned();
+        config.sink.dlq_topic = dlq.clone();
+        config.validate().expect("config validates");
+        assembler::assemble(&config, &config_dir).expect("assemble config");
+        vector_validate(&config.vector, &config_dir)
+            .await
+            .expect("vector validate");
+
+        let vector = spawn_assembled(vector_bin, work.path());
+
+        Some(Self {
+            fixture,
+            source,
+            sink,
+            dlq,
+            group,
+            admin,
+            produced: 0,
+            exporter_addr,
+            vector,
+            vector_bin: vector_bin.clone(),
+            work,
+        })
+    }
+
+    /// Restart Vector with the dead letter sink on `brokers`, and return the
+    /// ones it had.
+    async fn restart_with_dlq_brokers(&mut self, brokers: &str) -> String {
+        let _ = self.vector.kill().await;
+        let path = self.work.path().join("cfg").join("90_sink.yaml");
+        let text = fs::read_to_string(&path).expect("sink config");
+        let mut yaml: serde_json::Value =
+            scalo::yaml::from_str(&text, "90_sink.yaml", scalo::yaml::Profile::Config)
+                .expect("parse the sink config");
+        let key = &mut yaml["sinks"]["dfe_dlq_sink"]["bootstrap_servers"];
+        let had = key.as_str().expect("the DLQ sink's brokers").to_string();
+        *key = brokers.into();
+        fs::write(&path, scalo::yaml::to_string(&yaml).expect("yaml")).expect("write");
+        self.vector = spawn_assembled(&self.vector_bin, self.work.path());
+        had
+    }
+
+    async fn send(&mut self, payloads: &[String]) {
+        let mut config = self.fixture.config.clone();
+        config.group = format!("{}-producer", self.group);
+        config.topics = vec![self.source.clone()];
+        let producer = KafkaTransport::new(&config).await.expect("producer");
+        for payload in payloads {
+            let sent = producer
+                .send(&self.source, bytes::Bytes::from(payload.clone()))
+                .await;
+            assert!(sent.is_ok(), "seeding {payload} failed: {sent:?}");
+            self.produced += 1;
+        }
+        let _ = producer.close().await;
+    }
+
+    /// The offset the pipeline's group has committed on the source.
+    async fn committed(&self) -> i64 {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            // The broker has no lag to give for a group it hasn't heard from.
+            match self.admin.get_consumer_lag(&self.group, &self.source).await {
+                Ok(lag) => return self.produced - lag[&0],
+                Err(e) => assert!(Instant::now() < deadline, "consumer lag: {e}"),
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Whether the committed offset reaches `want` within [`SETTLE`].
+    async fn commits(&self, want: i64) -> bool {
+        let deadline = Instant::now() + SETTLE;
+        while self.committed().await < want {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+        true
+    }
+
+    /// Every record on `topic`, once it holds `want` and nothing more arrives.
+    async fn records(&self, topic: &str, want: usize) -> Vec<Vec<u8>> {
+        let mut config = self.fixture.config.clone();
+        config.group = format!("{}-{topic}-{}", self.group, unique_suffix());
+        config.topics = vec![topic.to_string()];
+        config.auto_offset_reset = "earliest".into();
+        let consumer = KafkaTransport::new(&config).await.expect("consumer");
+        let started = Instant::now();
+        let mut last = Instant::now();
+        let mut records = Vec::new();
+        while started.elapsed() < SETTLE
+            && (records.len() < want || last.elapsed() < Duration::from_secs(3))
+        {
+            // A topic that stays empty is read for this long before it counts.
+            if records.is_empty() && want > 0 && started.elapsed() > Duration::from_secs(15) {
+                break;
+            }
+            if let Ok(batch) = consumer.recv(10).await
+                && !batch.records.is_empty()
+            {
+                records.extend(batch.records.iter().map(|r| r.payload.to_vec()));
+                last = Instant::now();
+            } else {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let _ = consumer.close().await;
+        records
+    }
+
+    /// The sum of Vector's `metric` series carrying every one of `labels`, once
+    /// the exporter shows any.
+    async fn counted(&self, metric: &str, labels: &[&str]) -> f64 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let body = dfe_transform_vector::metrics::scrape::fetch_exposition(&self.exporter_addr)
+                .await
+                .unwrap_or_default();
+            let total: f64 = body
+                .lines()
+                .filter(|l| {
+                    l.strip_prefix(metric)
+                        .is_some_and(|rest| rest.starts_with('{'))
+                })
+                .filter(|l| labels.iter().all(|label| l.contains(label)))
+                .filter_map(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                .sum();
+            if total > 0.0 || Instant::now() >= deadline {
+                return total;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    fn set_topic_config(&self, topic: &str, change: &[&str]) {
+        let broker = self.fixture.broker().expect("a broker container");
+        let mut argv = vec![
+            "/opt/kafka/bin/kafka-configs.sh",
+            "--bootstrap-server",
+            "localhost:9093",
+            "--alter",
+            "--entity-type",
+            "topics",
+            "--entity-name",
+            topic,
+        ];
+        argv.extend_from_slice(change);
+        let _ = broker.exec(&argv);
+    }
+
+    async fn stop(mut self) {
+        let _ = self.vector.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.vector.wait()).await;
+        let _ = self
+            .admin
+            .delete_topics(&[&self.source, &self.sink, &self.dlq])
+            .await;
+    }
+}
+
+fn as_text(records: &[Vec<u8>]) -> Vec<String> {
+    records
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect()
+}
+
+/// A record that fails its transform is in the DLQ topic with its reason by the
+/// time its offset is committed. One that isn't JSON never leaves Vector's
+/// source, and it and an aborted one are only counted.
+#[tokio::test]
+async fn e2e_a_record_that_fails_its_transform_is_dead_lettered() {
+    let Some(mut run) = FailingRun::start("failed").await else {
+        return;
+    };
+    let good = r#"{"id":"good","n":"1"}"#.to_string();
+    let vrl_error = r#"{"id":"vrl","_org_id":"acme","n":"x"}"#.to_string();
+    let not_json = "{oops not json".to_string();
+    let abort = r#"{"id":"abort","drop":true,"n":"1"}"#.to_string();
+    run.send(&[good, vrl_error, not_json, abort]).await;
+
+    let committed_all = run.commits(4).await;
+    let sink = as_text(&run.records(&run.sink, 1).await);
+    let dead = run.records(&run.dlq, 1).await;
+    let dropped = run
+        .counted(
+            "vector_component_discarded_events_total",
+            &[r#"intentional="true""#],
+        )
+        .await;
+    let undecoded = run
+        .counted(
+            "vector_component_errors_total",
+            &[
+                r#"component_id="dfe_source""#,
+                r#"error_code="decoder_deserialize""#,
+            ],
+        )
+        .await;
+    let landed = format!(
+        "committed {}, sink {sink:?}, dlq {:?}, dropped on purpose {dropped}, \
+         undecoded {undecoded}",
+        run.committed().await,
+        as_text(&dead)
+    );
+    let source = run.source.clone();
+    run.stop().await;
+
+    assert!(committed_all, "the offset never reached 4: {landed}");
+    assert_eq!(sink.len(), 1, "only the good record is delivered: {landed}");
+    assert!(sink[0].contains(r#""n":1"#), "the transform ran: {landed}");
+    assert_eq!(
+        dead.len(),
+        1,
+        "the failed record is dead-lettered: {landed}"
+    );
+    assert_eq!(dropped, 1.0, "the abort is counted: {landed}");
+    assert_eq!(
+        undecoded, 1.0,
+        "the record that isn't JSON is counted: {landed}"
+    );
+
+    let entry: scalo::dlq::DlqEntry = serde_json::from_slice(&dead[0]).expect("scalo's DLQ entry");
+    assert_eq!(entry.service, "dfe-transform-vector", "{landed}");
+    assert_eq!(
+        entry.destination.as_deref(),
+        Some(source.as_str()),
+        "{landed}"
+    );
+    assert!(!entry.truncated, "{landed}");
+    assert!(entry.reason.contains("VRL runtime error"), "{landed}");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&entry.payload).expect("the failed record is JSON");
+    assert_eq!(payload["id"], "vrl", "{landed}");
+    assert_eq!(payload["n"], "x", "untransformed: {landed}");
+    assert!(
+        payload.get("metadata").is_none(),
+        "no Vector annotation: {landed}"
+    );
+    let wire: serde_json::Value = serde_json::from_slice(&dead[0]).expect("JSON");
+    assert_eq!(
+        wire["_json"]["id"], "vrl",
+        "the record is under _json: {landed}"
+    );
+    assert_eq!(wire["_org_id"], "acme", "the header is copied: {landed}");
+}
+
+/// While the dead letter can't be written, the source offset stays at the
+/// record that failed, though later records are delivered.
+#[tokio::test]
+async fn e2e_the_offset_holds_while_the_dead_letter_cannot_be_written() {
+    let Some(mut run) = FailingRun::start("holding").await else {
+        return;
+    };
+    // Nothing listens on port 1, so the write is retried and never lands.
+    let brokers = run.restart_with_dlq_brokers("127.0.0.1:1").await;
+    run.send(&[r#"{"id":"first","n":"1"}"#.to_string()]).await;
+    assert!(
+        run.commits(1).await,
+        "the pipeline never committed its first record"
+    );
+
+    run.send(&[
+        r#"{"id":"held","n":"x"}"#.to_string(),
+        r#"{"id":"after","n":"2"}"#.to_string(),
+    ])
+    .await;
+    let delivered = as_text(&run.records(&run.sink, 2).await);
+    // Past two commit intervals of the source.
+    let watched = Instant::now() + Duration::from_secs(12);
+    let mut highest = run.committed().await;
+    while Instant::now() < watched {
+        highest = highest.max(run.committed().await);
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let held_back = as_text(&run.records(&run.dlq, 0).await);
+    run.restart_with_dlq_brokers(&brokers).await;
+    let released = run.commits(3).await;
+    let dead = as_text(&run.records(&run.dlq, 1).await);
+    let committed = run.committed().await;
+    run.stop().await;
+
+    assert!(
+        held_back.is_empty(),
+        "the dead letter was written: {held_back:?}"
+    );
+    assert_eq!(
+        highest, 1,
+        "committed past a record the DLQ does not hold: sink {delivered:?}, dlq {dead:?}"
+    );
+    assert_eq!(
+        delivered.len(),
+        2,
+        "later records are delivered: {delivered:?}"
+    );
+    assert!(
+        released,
+        "the offset stayed at {committed} once the DLQ was back"
+    );
+    assert!(!dead.is_empty(), "nothing reached the DLQ");
+    assert!(dead.iter().all(|d| d.contains("held")), "{dead:?}");
+}
+
+/// A record a broker refuses for good, on the sink or the DLQ topic, is lost
+/// with its offset committed past it, and is counted as rejected.
+#[tokio::test]
+async fn e2e_a_record_a_broker_refuses_for_good_is_counted_as_rejected() {
+    // A compacted topic refuses a record with no key.
+    for (on_dlq, refused) in [
+        (false, r#"{"id":"refused","n":"1"}"#),
+        (true, r#"{"id":"refused","n":"x"}"#),
+    ] {
+        let name = if on_dlq { "nodlq" } else { "nosink" };
+        let Some(mut run) = FailingRun::start(name).await else {
+            return;
+        };
+        let topic = if on_dlq { &run.dlq } else { &run.sink };
+        run.set_topic_config(topic, &["--add-config", "cleanup.policy=compact"]);
+        run.send(&[refused.to_string()]).await;
+        // Filtered by the transform, so nothing but its offset moves.
+        run.send(&[r#"{"drop":true}"#.to_string()]).await;
+        let committed = run.commits(2).await;
+
+        let mut drops = DeadLetterDrops::rejected();
+        let mut merger = dfe_transform_vector::metrics::scrape::ExpositionMerger::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut counted = 0;
+        while counted == 0 && Instant::now() < deadline {
+            let body = dfe_transform_vector::metrics::scrape::fetch_exposition(&run.exporter_addr)
+                .await
+                .unwrap_or_default();
+            counted = drops.record(&merger.merge(&body));
+            sleep(Duration::from_millis(500)).await;
+        }
+        run.stop().await;
+
+        assert!(committed, "{name}: the offset did not move past the record");
+        assert_eq!(counted, 1, "{name}: the refusal is not counted");
+    }
+}

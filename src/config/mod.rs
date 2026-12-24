@@ -17,6 +17,7 @@
 //!   5. Hard-coded defaults
 
 pub mod assembler;
+pub mod failed;
 pub mod generate;
 pub mod kafka_defaults;
 pub mod loader;

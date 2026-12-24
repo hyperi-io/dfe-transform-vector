@@ -523,7 +523,7 @@ fn exposition(served: u64, received: u64, sent: u64) -> String {
 /// Repetition sets the mix: flat JSON dominates a DFE pipeline, nested and
 /// embedded-JSON events are common, a large batched record and a line that is
 /// not JSON at all are the tails -- and the last one is the only path that
-/// reaches the supervisor's non-object fallback.
+/// reaches the supervisor's dead-letter leg.
 fn corpus() -> Vec<Bytes> {
     let mut payloads = Vec::with_capacity(20);
     for _ in 0..9 {
@@ -551,8 +551,8 @@ const NESTED: &[u8] = br#"{"_timestamp":"2026-09-16T01:02:04Z","org_id":"bigcorp
 /// An event whose `message` is itself JSON -- the shape a transform unpacks.
 const EMBEDDED: &[u8] = br#"{"_timestamp":"2026-09-16T01:02:05Z","org_id":"contoso","_source":"orders","level":"warn","message":"{\"event\":\"order_placed\",\"order_id\":\"o-7821\",\"items\":[{\"sku\":\"sku-1\",\"qty\":2},{\"sku\":\"sku-9\",\"qty\":1}],\"total_cents\":12750,\"customer\":{\"id\":\"u-7\",\"tier\":\"gold\"}}"}"#;
 
-/// A line that is not JSON -- the supervisor carries it as `{"message": ...}`
-/// rather than dropping it.
+/// A line that is not JSON -- the supervisor dead-letters it, or with the DLQ
+/// off carries it as `{"message": ...}`.
 const NOT_JSON: &[u8] =
     b"<134>1 2026-09-16T01:02:06Z web-07 sshd 4021 - - Accepted publickey for derek from 198.51.100.7 port 54122 ssh2";
 

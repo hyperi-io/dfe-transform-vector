@@ -257,6 +257,13 @@ async fn run_transform_service(
         "starting dfe-transform-vector"
     );
 
+    if !config.dlq.0.enabled {
+        warn!(
+            "dlq.enabled is false: a record that errors in a transform is passed on unchanged \
+             unless the transform says otherwise, and no failed record is kept"
+        );
+    }
+
     debug!(
         vector_binary = %config.vector.binary,
         vector_data_dir = %config.vector.data_dir,
