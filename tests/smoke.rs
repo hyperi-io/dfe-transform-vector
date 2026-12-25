@@ -258,8 +258,7 @@ fn cli_config_check_with_valid_fixture() {
 ///
 /// `main` has to hand those keys to `CommonArgs` before `run_app` reads them.
 /// Miss that and the listener binds `0.0.0.0:9090` and the logger runs at
-/// `info` no matter what the ConfigMap says -- silently, which is how it went
-/// unnoticed. The unit tests cover `fill_common_args`. This covers the call.
+/// `info`, silently, no matter what the ConfigMap says. The unit tests cover `fill_common_args`. This covers the call.
 #[test]
 fn cli_config_check_reports_the_config_files_metrics_and_log_settings() {
     let dir = tempfile::TempDir::new().expect("tempdir");

@@ -1903,13 +1903,12 @@ fn config_empty_file_loads_defaults() {
     let path = dir.path().join("empty.yaml");
     fs::write(&path, "").unwrap();
 
-    // Empty YAML is valid -- deserialises as null, which should either
-    // produce defaults or an error (both acceptable)
-    let _ = load_config(Some(path.to_str().unwrap()));
+    let config = load_config(Some(path.to_str().unwrap())).unwrap();
+    assert_eq!(config, Config::default());
 }
 
 #[test]
-fn config_unknown_fields_are_rejected() {
+fn config_unknown_nested_keys_are_ignored_and_the_rest_loads() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("extra.yaml");
     fs::write(
@@ -1929,14 +1928,9 @@ sink:
     )
     .unwrap();
 
-    // serde strict mode should reject unknown fields
-    let result = load_config(Some(path.to_str().unwrap()));
-    // If serde is not in deny_unknown_fields mode, this passes -- that's a finding
-    // Either way, the test documents the current behaviour
-    if let Ok(config) = result {
-        // At minimum the known fields should be correct
-        assert_eq!(config.pipeline.name, "test");
-    }
+    let config = load_config(Some(path.to_str().unwrap())).unwrap();
+    assert_eq!(config.pipeline.name, "test");
+    assert_eq!(config.sink.topic, "out");
 }
 
 #[test]
@@ -2176,8 +2170,7 @@ fn the_emitted_schema_lists_every_transport_name_the_file_reads() {
 /// A raw `librdkafka_options` entry that weakens the transport.
 ///
 /// Over a big dial the derived-key check refuses it outright. With the big
-/// dials off, the floor judges the typed protocol, PLAINTEXT, which production
-/// refuses whatever the raw map says -- scalo judges typed fields only.
+/// dials off, scalo's floor refuses it in every environment.
 #[test]
 fn a_raw_librdkafka_security_override_that_weakens_the_transport_is_refused() {
     let mut config = full_config(None);
@@ -2203,12 +2196,9 @@ fn a_raw_librdkafka_security_override_that_weakens_the_transport_is_refused() {
         ),
         ("sasl.mechanism".to_string(), "PLAIN".to_string()),
     ]);
-    // The raw map's own refusal, in any environment, arrives with the scalo bump.
-    assert_floor_refused(
-        validate_with_app_env(&config, Some("production")),
-        "sink",
-        "PLAINTEXT",
-    );
+    for app_env in [None, Some("production")] {
+        assert_floor_refused(validate_with_app_env(&config, app_env), "sink", "PLAIN");
+    }
 }
 
 /// The file a user-declared Kafka component is written into.

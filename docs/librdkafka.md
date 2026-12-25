@@ -49,7 +49,7 @@ A few keys are derived from the big dials and written after the merge, so `librd
 
 librdkafka has no key for the TLS version floor, so the supervisor writes the profile's floor to `<config_dir>.openssl.cnf` and starts Vector with `OPENSSL_CONF` naming it. One file covers the whole Vector process, so `config-check` rejects a source and sink with TLS on whose profiles need different floors. One side on TLS, or both on the same profile, is fine.
 
-`config-check` rejects a config that sets one of these in `librdkafka_options`, and names the big dial that owns the key. The central profile can set one, and the big dial overwrites it. Any other key can be set in either, bar three checks on the merged layers:
+`config-check` rejects one of these in `librdkafka_options` while its big dial writes it (see "Written when"), and names the dial. The central profile can set one, and the big dial overwrites it. Any other key can be set in either, bar three checks on the merged layers:
 
 - A key that carries a credential, such as `sasl.password`, is rejected, because these options reach Vector's config as text.
 - `enable.auto.offset.store: true` is rejected on the source, because librdkafka would then store offsets at fetch, before the sink acknowledges.
@@ -77,8 +77,6 @@ Add a central `producer.production` naming only `linger.ms: "50"` and `socket.na
 
 This app reads `CONSUMER_PRODUCTION` for the source and `PRODUCER_PRODUCTION` for the sink, and no other profile. The librdkafka defaults below are those of the librdkafka release Vector bundles.
 
-The consumer profile:
-
 | Consumer setting | Value | librdkafka default |
 |---|---|---|
 | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` |
@@ -94,8 +92,6 @@ The consumer profile:
 - `queued.min.messages`: pre-fetch queue depth, large enough for batching and small enough to bound memory and rebalance lag.
 - `enable.auto.commit`: suits a service that commits by hand after processing. This app overrides it back to `true` -- see [Service overrides](#service-overrides).
 - `statistics.interval.ms`: librdkafka internal metrics at 1-second granularity.
-
-The producer profile:
 
 | Producer setting | Value | librdkafka default |
 |---|---|---|

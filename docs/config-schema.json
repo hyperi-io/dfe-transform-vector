@@ -1226,7 +1226,7 @@
       }
     },
     "DeadLetterConfig": {
-      "description": "The dead-letter queue: scalo's `DlqConfig` as written.\n\nThe direct transport's bridge writes through it, by default to NDJSON files\nunder `/var/spool/scalo/dlq`, which the deployment contract declares\nwritable. Where they can't be written, a direct run doesn't start. On the\nbus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and\n`max_payload_bytes` apply. With `source.transport: direct` and a bus sink,\nwhat the intake rejects goes to the files. With `enabled: false` a failed\nrecord is not kept, and an oversize one is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
+      "description": "The dead-letter queue: scalo's `DlqConfig` as written.\n\nThe direct transport's bridge writes through it, by default to NDJSON files\nunder `/var/spool/scalo/dlq`, which the deployment contract declares\nwritable. Where they can't be written, a direct run doesn't start. On the\nbus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and\n`max_payload_bytes` apply. With `source.transport: direct` and a bus sink,\nwhat the intake rejects goes to the files. With `enabled: false` a failed\nrecord is passed on unchanged unless its transform sets `drop_on_error: true`,\nand an oversize one is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig"
     },
     "DlqConfig": {

@@ -194,7 +194,7 @@ flowchart TB
 
 ## Components
 
-The two boxes in Figure 1, then the parts inside each, as Figure 2 draws them:
+The two boxes inside the pod in Figure 1:
 
 | Part | Role | Page |
 |---|---|---|
@@ -214,7 +214,7 @@ You write the `transforms:` and `enrichment_tables:` blocks. The supervisor gene
 
 ## External dependencies
 
-What the stage talks to, and what can stand in for it:
+Kafka is whatever broker `source.brokers` and `sink.brokers` reach. The direct transport needs none.
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
@@ -223,26 +223,25 @@ What the stage talks to, and what can stand in for it:
 | Dead-letter queue | Records that can't be delivered | `dfe_transform_dlq` on the bus, a file spool on direct |
 | dfe-engine | Writing a deployment per source config | - |
 
-- Kafka is whatever broker `source.brokers` and `sink.brokers` reach. The direct transport needs none.
-- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON, nest too deep for Vector or are too large for the pod's memory once parsed, and runs Vector rejects for good.
+- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON, nest too deep for Vector, hold over 990,000 values or are too large for the pod's memory once parsed, and runs Vector rejects for good.
 - dfe-infra's `apps.yaml` declares the app, so dfe-engine has no code for it.
 
 ## Deployment variants
 
-Where the stage runs, and what turns it on:
+One Vector runs per pod, and replicas scale out.
 
 | Variant | What runs |
 |---|---|
 | Docker `single` | One per source with a Vector transform, on by default |
 | Kubernetes, every profile | On request, one per source config, replicas set by KEDA |
 
-One Vector runs per pod, and replicas scale out. The released chart scales on CPU. dfe-infra's values add a pressure trigger in `single`, `scale` and `mesh`, which reads the pod's [scaling pressure](vector.md#scaling-and-failure): records waiting, the sink buffer and memory. Lag isn't a KEDA trigger of its own, because it rises when a downstream stage breaks and more pods can't fix that. A stalled sink holds the pressure at 0.
+The released chart scales on CPU. dfe-infra's values add a pressure trigger in `single`, `scale` and `mesh`, which reads the pod's [scaling pressure](vector.md#scaling-and-failure): records waiting, the sink buffer and memory. Lag isn't a KEDA trigger of its own, because it rises when a downstream stage breaks and more pods can't fix that. A stalled sink holds the pressure at 0.
 
 The chart mounts the config and transform files, and an edit to either rolls the pods. Outside a chart, a transform change hot-reloads. The config layers and what the chart fixes are in [reference/configuration.md](reference/configuration.md).
 
 **Operations.** `/readyz` means Vector survived 500 ms after spawn and its sink isn't stalled. A pod with an unreachable broker and nothing held stays Ready. Vector's exporter on 9598 is a loopback debug surface, and 9090 is the scrape target.
 
-**Performance.** Vector's buffers have no memory cap of their own, so the pod's limit has to cover Vector's worst case. For VRL alone, [dfe-transform-vrl](https://github.com/hyperi-io/dfe-transform-vrl) runs in-process with bounded buffers.
+**Performance.** Vector's buffers have no memory cap of their own. Size the pod's limit for Vector's worst case. For VRL alone, [dfe-transform-vrl](https://github.com/hyperi-io/dfe-transform-vrl) runs in-process with bounded buffers.
 
 ## Design considerations
 
@@ -250,22 +249,21 @@ The chart mounts the config and transform files, and an edit to either rolls the
 
 A failed validate is logged as the components and error codes alone, never the source Vector quotes. Credentials reach Vector as `SECRET[...]` file references. Vector runs without the `DFE_TRANSFORM_VECTOR_*` variables, and VRL's `get_env_var` can read the rest of its environment.
 
-**Reliability.** Delivery is at least once on both transports. A crashed Vector restarts on an exponential backoff capped at a minute, with no crash limit. A failed bridge leg stops the process, because its senders would otherwise retry forever against a live pod.
+**Reliability.** Delivery is at least once on both transports, except for the records [Dead letters](#dead-letters) lists as dropped. A crashed Vector restarts on an exponential backoff capped at a minute, with no crash limit. A failed bridge leg stops the process, because its senders would otherwise retry forever against a live pod.
 
 ### Dead letters
 
-With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason. On direct so does one that isn't JSON, one nested too deep for Vector to decode, one [too large for the pod's memory](direct-transport.md#scaling-and-failure) once parsed and a run Vector's source rejects for good. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
-
-A VRL `abort` is counted in `records_filtered_total`. These don't get there:
+With `dlq.enabled`, the default, the records [External dependencies](#external-dependencies) lists reach the DLQ with a reason. A VRL `abort` is counted in `records_filtered_total`. These don't reach the DLQ:
 
 - A record on bus that isn't JSON. Vector's source drops it and counts it on `vector_component_errors_total{component_id="dfe_source",error_code="decoder_deserialize"}`.
-- A record a sink rejects for a reason other than size, such as an unknown topic, a denied write or an invalid record. Vector can't reroute what a sink rejects, so it is dropped and its offset committed. Alarm on `pipeline_dead_letters_dropped_total{reason="rejected"}`.
+- On bus, a record the sink rejects for a reason other than size, such as an unknown topic, a denied write or an invalid record. Vector can't reroute what a sink rejects, so it is dropped and its offset committed. Creating the topic or allowing the write later doesn't bring it back. Alarm on `pipeline_dead_letters_dropped_total{reason="rejected"}`.
 - A dead letter the DLQ topic rejects for good. Later offsets are committed past it, and it counts under `rejected` too.
 - A record the next stage's listener rejects on direct. scalo's gRPC client gives a rejection for good and one that can clear the same answer, so it is held and retried.
 - A record a `filter` or `route` condition errors on. Vector reads the condition as false.
-- A failure in a `remap` that sets `drop_on_error: false` or `reroute_dropped: false`, or whose `dropped` output your own transform reads.
+- A failure in a `remap` that sets `drop_on_error` or `reroute_dropped` to `false`. The record is passed on unchanged unless that `remap` sets `drop_on_error: true`, which drops it.
+- A failure in a `remap` whose `dropped` output your own transform reads.
 
-With `dlq.enabled: false` nothing is dead-lettered: an errored record is passed on unchanged, and one that isn't JSON is wrapped as a `message` on direct. A record the direct bridge can't deliver is dropped and counted in `pipeline_dead_letters_dropped_total`.
+With `dlq.enabled: false` nothing is dead-lettered. An errored record is passed on unchanged unless its transform sets `drop_on_error: true`, so a masking transform that fails sends the record on unmasked. What happens to the other records is in [Scaling and failure](vector.md#scaling-and-failure).
 
 ## Why it's built this way
 

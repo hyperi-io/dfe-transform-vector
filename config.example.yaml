@@ -43,6 +43,7 @@ dfe_source: "my_source"
 #     profile: "cnsa2"
 #     cert_file: "/etc/tls/tls.crt"
 #     key_file: "/etc/tls/tls.key"
+#   allow_insecure_transport: false    # true lets production run without TLS here
 #   brokers:
 #     - "localhost:9092"
 #   topics:
@@ -90,6 +91,7 @@ dfe_source: "my_source"
 #     profile: "cnsa2"
 #     trust: "bundle"
 #     ca_paths: "/etc/tls/ca.crt"
+#   allow_insecure_transport: false    # bus only: true lets production run without TLS
 #   brokers:
 #     - "localhost:9092"
 #   topic: "enriched_events_land"
@@ -195,8 +197,8 @@ logging:
 # buffer and pod memory. docs/vector.md says how each counts.
 #
 # What scales this app is the chart's KEDA ScaledObject: CPU, plus any trigger
-# a deployment adds. The subprocess circuit pins scaling_pressure to 0 while
-# Vector is down, which matters only to a trigger that reads it.
+# a deployment adds. scaling_pressure reads 0 while Vector is down or its sink is
+# stalled, which matters only to a trigger that reads it.
 # scaling:
 #   enabled: true
 #   memory_gate_threshold: 0.8

@@ -10,10 +10,9 @@
 //!
 //! The failures this file guards against all look identical from outside: the
 //! YAML parses, `validate()` passes, the pod starts, and the setting does
-//! nothing. Every case below was a live defect -- `metrics.address` while the
-//! listener bound `0.0.0.0:9090`, `logging.*` while the subscriber read scalo's
-//! own cascade, `metrics.vector_metrics_address` while the exporter address was
-//! hard-coded, and a `config.example.yaml` that could not start at all.
+//! nothing. The cases hold `metrics.address` to the listener's bind,
+//! `logging.*` to the subscriber, `metrics.vector_metrics_address` to the
+//! exporter, and `config.example.yaml` to starting at all.
 
 use std::path::{Path, PathBuf};
 
@@ -266,9 +265,7 @@ fn a_librdkafka_option_the_generator_leaves_alone_is_accepted() {
 
 /// Every committed config file must load AND validate.
 ///
-/// Walks rather than naming files: `config.example.yaml` shipped for months
-/// unable to start (`sink.topic must not be empty`) because only the fixtures
-/// were exercised, and a fixture added tomorrow would have the same gap.
+/// Walks rather than naming files, so a config added later is covered.
 #[test]
 fn every_committed_config_file_loads_and_validates() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

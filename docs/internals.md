@@ -115,13 +115,13 @@ The wiring follows these rules:
 - An input names a component (`parse`) or one of its named outputs (`split.accepted`). A `route` or `exclusive_route` has named outputs only, so a bare reference to one is rejected.
 - Every output nothing reads feeds the sink, through `dfe_size_cap` on bus, each unread route and its `_unmatched` included.
 - A transform file declares only `transforms` and `enrichment_tables`. A `sources:` key, a `lua` transform, or a table outside `transforms.data_dir` or on a credential path is rejected.
-- A transform can't read a file, reach the network or inflate a record. A transform that sets `file` or `files` is rejected, and so is VRL anywhere in one that calls `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4` or `decode_snappy`, or passes `psl` to `parse_etld` or `alias_sources` to `parse_groks`. dfe-transform-vrl refuses the same functions.
+- A transform can't read a file, reach the network or inflate a record. A transform that sets `file` or `files` is rejected, and so is VRL anywhere in one that calls `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4` or `decode_snappy`, or passes `psl` to `parse_etld` or `alias_sources` to `parse_groks`. dfe-transform-vrl rejects the same functions.
 - Every `inputs` reference must resolve, every transform must be reachable from `dfe_source`, and the graph must have no cycle. The error names the component: `component 'enrich' references undefined input 'parser'`.
 - Once every enrichment table file proves readable, `vector validate --no-environment` over the directory is the last gate. Its failure is reported as the components Vector named and their VRL error codes. Vector's report quotes the failing source, so none of that is logged.
 
 ## Interfaces
 
-The files in `vector.config_dir`:
+The files in `vector.config_dir`, which a reload swaps whole:
 
 | File | What it holds |
 |---|---|
@@ -146,11 +146,15 @@ While `dlq.enabled` is true, `dfe_size_cap_dlq` remaps each record from `_unmatc
 
 The head and the copied values share `dlq.max_payload_bytes`, 512 KiB by default, held to half of what `message.max.bytes` leaves. `null` leaves that half alone as the limit. `dfe_dlq_sink` uses the main sink's brokers, credentials and librdkafka options, writes JSON with no key, and holds in a 500-event memory buffer that blocks when full, so an unreachable broker back-pressures the source rather than dropping the entry. With `dlq.enabled: false` there is no remap or second sink, and `dfe_size_cap` is a `filter` that drops the record.
 
-While `dlq.enabled` is true, records a transform errors on are routed too. Each `remap` gets `drop_on_error` and `reroute_dropped`, and `dfe_failed` keeps the errors from those outputs and discards the aborts. `dfe_failed_dlq` turns an error into scalo's DLQ entry for `dfe_dlq_sink`, with the record under `_json`, or its head under `_raw` when it is over `dlq.max_payload_bytes`. On direct `dfe_failed_return` hands a failed record back through `dfe_sink` to the bridge, under a random key kept in `vector.data_dir/dead-letter-key`. A reason is cut to 1,024 characters.
+While `dlq.enabled` is true, records a transform errors on are routed too. Each `remap` gets `drop_on_error` and `reroute_dropped`, unless it sets either to `false` or your own transform reads its `dropped` output. `dfe_failed` keeps the errors from those outputs and discards the aborts. `dfe_failed_dlq` turns an error into scalo's DLQ entry for `dfe_dlq_sink`, with the record under `_json`, or its head under `_raw` when it is over the head cap above.
+
+On direct `dfe_failed_return` hands a failed record back through `dfe_sink` to the bridge, under a random key kept in `vector.data_dir/dead-letter-key`. A transform's error reason is cut to 1,024 characters.
 
 ## Scaling and failure
 
-The watcher polls the config file `--config` names, or `./settings.yaml` without one, and the `.yaml` and `.yml` files of `transforms.dir`, or the listed `transforms.files`, every `reload.poll_interval_secs` (30 by default). A kubelet ConfigMap update, which repoints the `..data` symlink, counts as a change. A SIGHUP to the supervisor starts the same reload. An edit made while the service starts counts too. Enrichment table files are not watched, and with `reload.enabled: false` nothing is, and a SIGHUP is logged and ignored.
+Every `reload.poll_interval_secs` (30 by default) the watcher polls the config file and the `.yaml` and `.yml` files of `transforms.dir`, or the listed `transforms.files`. The config file is the one `--config` or `DFE_TRANSFORM_VECTOR_CONFIG` names, else `./settings.yaml`. A `settings.yaml` read from `/config` or `~/.config` isn't watched. A kubelet ConfigMap update, which repoints the `..data` symlink, counts as a change.
+
+A SIGHUP to the supervisor starts the same reload. An edit made while the service starts counts too. Enrichment table files are not watched, and with `reload.enabled: false` nothing is, and a SIGHUP is logged and ignored.
 
 1. The config is re-read and validated.
 2. A change to the app's keys outside the `transforms` block is rejected. The watcher logs `non-transform config changed -- requires pod restart`, counts `rejected`, and keeps the running config. The change stays in the file, so every later transform change is rejected until the pod restarts or the edit is reverted, which lets the next transform change reload. scalo's sections in the file are read once at startup and not compared: an edit to one needs a restart, and the watcher reloads the transforms and counts `success` without applying it.
@@ -158,18 +162,18 @@ The watcher polls the config file `--config` names, or `./settings.yaml` without
 4. The two directories swap in one `renameat2(RENAME_EXCHANGE)`, so a Vector restarted mid-reload reads the old directory or the staged one. A filesystem that can't swap directories gets the files copied in place, which is not atomic.
 5. Vector gets a SIGHUP, and its exporter is read for the outcome: `vector_reloaded_total` counts `success`, a refusal in `vector_component_errors_total` counts `error` and swaps the old directory back, and no answer within 60 s counts `unconfirmed`.
 
-A failed file change is retried on the same files, from twice the poll interval to one minute. A failed SIGHUP reload of unchanged files waits for the next change or SIGHUP. `transform_vector_config_reloads_total{result}` counts `success`, `error`, `rejected` and `unconfirmed`. scalo's `config_reloads_total{result}` counts `success` and `error`, a rejection included.
+A failed file change is retried on the same files, from twice the poll interval to one minute. A failed SIGHUP reload of unchanged files waits for the next change or SIGHUP. `transform_vector_config_reloads_total{result}` counts `success`, `error`, `rejected` and `unconfirmed`. scalo's `config_reloads_total{result}` counts `success`, and every other outcome as `error`.
 
 In a chart deployment an edit to the config or a file set rolls the pods anyway, because the chart hashes both into the pod template.
 
 ## Key metrics
 
-Read these from `:9090/metrics`:
+A reload's outcome adds one to both reload counters on `:9090/metrics`.
 
 | Metric | Healthy when |
 |---|---|
 | `transform_vector_config_reloads_total{result}` | `success` per change. `rejected`: an edit awaits restart |
-| `config_reloads_total{result}` | No `error`, which here includes a rejected edit |
+| `config_reloads_total{result}` | No `error`, which is any outcome but `success` |
 | `config_validation_errors_total` | Flat |
 
 ## Related

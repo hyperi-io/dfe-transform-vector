@@ -13,10 +13,10 @@ A Rust supervisor that runs Vector as a child process so a Vector pipeline behav
 | Path | What it holds |
 |---|---|
 | `src/main.rs` | CLI entry. Fills scalo's `CommonArgs` from the loaded config before `run_app`, which is what makes `metrics.address` and `logging.*` take effect |
-| `src/config/` | `loader` (the config and its env layers) and the Vector config it becomes: `generate`, `wiring`, `transforms`, `secrets`, `assembler`, `validate`, plus `reload`, `staging` and `kafka_defaults` |
+| `src/config/` | `loader` (the config and its env layers) and the Vector config it becomes: `generate`, `failed` (failed records to the DLQ), `wiring`, `transforms`, `secrets`, `assembler`, `validate`, plus `reload`, `staging` and `kafka_defaults` |
 | `src/vector/` | `process` spawn and backoff, `lifecycle` states, and `binary` -- version selection kept pure and NOT on the run path, which its header explains |
 | `src/bridge.rs` | The direct-transport translation between scalo `Transport/Push` and Vector `PushEvents`. Does nothing on `bus` |
-| `src/health.rs`, `src/metrics.rs`, `src/metrics/scrape.rs` | Readiness publishing, and the scrape that merges `vector_*` into scalo's registry |
+| `src/health.rs`, `src/metrics.rs`, `src/metrics/scrape.rs`, `src/metrics/pressure.rs` | Readiness publishing, the scrape that merges `vector_*` into scalo's registry, and the scaling pressure read from it |
 | `src/deployment.rs`, `src/vector-layer.dockerfile` | `contract()`, the source the Dockerfile and the released chart are generated from, and the two-binary image override spliced onto scalo's generated Dockerfile |
 | `templates/bus.yaml`, `templates/direct.yaml` | Whole runnable Vector topologies, one per transport, commented per field |
 | `pipelines/filebeat/` | The bundled filebeat pipeline. The image does not ship it |

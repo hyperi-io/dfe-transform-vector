@@ -241,7 +241,8 @@ pub struct Config {
 /// bus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and
 /// `max_payload_bytes` apply. With `source.transport: direct` and a bus sink,
 /// what the intake rejects goes to the files. With `enabled: false` a failed
-/// record is not kept, and an oversize one is dropped and counted on
+/// record is passed on unchanged unless its transform sets `drop_on_error: true`,
+/// and an oversize one is dropped and counted on
 /// `pipeline_dead_letters_dropped_total`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
@@ -978,7 +979,8 @@ impl Config {
     ///   1. CLI args (handled by caller)
     ///   2. Flat env overrides (`DFE_TRANSFORM_VECTOR_SOURCE_BROKERS`, etc.)
     ///   3. Env vars with `__` nesting (`DFE_TRANSFORM_VECTOR_SOURCE__BROKERS`)
-    ///   4. The file `config_path` names, which is the whole config: scalo reads no
+    ///   4. The file `config_path` names, from `--config` or
+    ///      `DFE_TRANSFORM_VECTOR_CONFIG`, which is the whole config: scalo reads no
     ///      standard location and no `.env` beside it
     ///   5. With no `config_path`: `.env` in the working directory, never a parent's,
     ///      then scalo's `settings.yaml` locations

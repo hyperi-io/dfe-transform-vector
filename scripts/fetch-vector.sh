@@ -22,9 +22,7 @@
 # make that safe:
 #
 #   - The cache directory is keyed by version, so no run ever writes over a
-#     binary another run is about to exec. Extracting straight into a shared
-#     bin/ produced `ETXTBSY` ("Text file busy") when one test exec'd the binary
-#     while another was still writing it.
+#     binary another run is about to exec, which would fail with `ETXTBSY`.
 #   - Download and extraction happen in a private temp directory, promoted with
 #     one rename, so a reader sees either no directory or a complete one. A
 #     mkdir lock stops N runs downloading the same tarball; losing that race
@@ -38,8 +36,7 @@ CACHE_DIR="${REPO_ROOT}/.tmp/vector"
 # Target triple, as upstream spells it in the release asset names.
 #
 # The arch spelling is NOT portable across their OS builds: 64-bit ARM is
-# `aarch64-unknown-linux-gnu` but `arm64-apple-darwin`. Deriving one arch name
-# and appending an OS -- which this did -- 404s on macOS, so the whole triple is
+# `aarch64-unknown-linux-gnu` but `arm64-apple-darwin`, so the whole triple is
 # chosen here.
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -146,11 +143,8 @@ TARBALL="vector-${VECTOR_VERSION}-${TRIPLE}.tar.gz"
 # The GitHub release, because packages.timber.io publishes later: 0.61.0 was missing there 11 days after release.
 URL="https://github.com/vectordotdev/vector/releases/download/v${VECTOR_VERSION}/${TARBALL}"
 
-# Extract the whole archive rather than naming one member. Asking tar for
-# `./vector-<triple>/bin/vector` matched nothing in the macOS tarball, whose
-# members carry no `./` prefix -- so nothing was extracted and the failure
-# surfaced later as a chmod on a missing file. The Linux tarball does carry the
-# prefix, which is why this only broke off-CI.
+# Extract the whole archive rather than naming one member: members carry a `./`
+# prefix in the Linux tarball and none in the macOS one.
 curl -fsSL -o "${WORK_DIR}/${TARBALL}" "${URL}"
 # macOS has shasum and no sha256sum.
 if command -v sha256sum >/dev/null 2>&1; then

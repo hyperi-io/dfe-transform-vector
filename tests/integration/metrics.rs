@@ -8,8 +8,7 @@
 
 //! Metrics registration completeness and health endpoint behaviour.
 //!
-//! Note: the wrapper no longer runs its own metrics HTTP server. The
-//! scalo `ServiceRuntime` owns `/metrics`. These tests register
+//! The scalo `ServiceRuntime` owns `/metrics`. These tests register
 //! `WrapperMetrics` against the process-wide `MetricsManager` from
 //! `common::metrics_fixture` and exercise the `render()` output directly --
 //! what shows up on the live `/metrics` endpoint in production. Building a
@@ -105,10 +104,8 @@ fn metrics_lifecycle_state_labels_are_correct() {
 }
 
 // ---------------------------------------------------------------------------
-// Double-init regression -- WrapperMetrics must NOT create its own
-// MetricsManager. The whole point of the May 2026 refactor was to use
-// the runtime's manager so we have exactly one /metrics endpoint, one
-// global recorder, and no port-bind collision.
+// WrapperMetrics must NOT create its own MetricsManager: a second one would
+// bind the same port and split the metrics across two recorders.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -559,17 +556,6 @@ async fn a_sink_the_broker_refuses_everything_is_not_ready_and_counts_rejected()
 // The probe endpoints are exercised in `tests/integration/lifecycle.rs`, which
 // registers into scalo's process-global health registry and must be the only
 // test that does.
-
-#[allow(dead_code, unused_imports)]
-mod _suppress_unused {
-    // Keep these in scope so removing them in a careless edit doesn't
-    // silently break the helpers that other test modules import.
-    use super::Arc;
-}
-
-// Marker: the old serve_metrics tests have been deleted -- the wrapper no
-// longer runs a second HTTP server. Vector's own prometheus_exporter stays on
-// loopback and is merged into this registry by the scrape task above.
 
 /// A Vector the supervisor restarted can count past the old total before the
 /// next scrape. The PID change says it is a new process, so the merged

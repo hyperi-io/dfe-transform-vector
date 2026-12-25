@@ -10,7 +10,7 @@
 //! the fixture, taken a stage further by each arm in the order the bridge runs them. Each arm adds,
 //! and drains to:
 //!
-//! - `control_copy_batch_b100`: a copy of each payload, which no bridge change touches. A copied record.
+//! - `control_copy_batch_b100`: a copy of each payload, with no bridge code. A copied record.
 //! - `event_batch_b100`: each payload sized against a run's budget, then read as the JSON event
 //!   Vector's protocol carries. A read event.
 //! - `depth_batch_b100`: each event checked against Vector's decode depth. An admitted event.

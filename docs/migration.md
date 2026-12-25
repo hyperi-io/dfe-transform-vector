@@ -108,8 +108,6 @@ Key differences:
 
 The chart creates no Secret, so the Kafka SASL secret comes from wherever your deployment supplies it. Node placement moves across through the chart's `nodeSelector` and `tolerations`.
 
-What changes, element by element:
-
 | Element | Before | After |
 |---|---|---|
 | Chart source | `helm.vector.dev` | A thin chart from each release, on scalo-service |
@@ -120,7 +118,7 @@ What changes, element by element:
 | Config format | Full Vector YAML (`customConfig`) | Big-dial config (source/sink/transforms) |
 | Transform delivery | Inline VRL in `customConfig` | YAML files in `transforms.dir`, delivered as above |
 | DAG wiring | Manual (inline in values) | Auto-wired by the app |
-| Reload | Vector's `--watch-config`, where the args set it | In-place file edits reload, chart changes roll pods |
+| Reload | Vector's `--watch-config`, where the args set it | Edited transform file reloads, chart change rolls the pods |
 | Crash recovery | K8s pod restart only | The app restarts Vector with backoff, inside the pod |
 
 ## Cutover procedure

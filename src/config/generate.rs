@@ -646,8 +646,7 @@ fn input_list(inputs: &[String]) -> Value {
 ///
 /// `address` is `metrics.vector_metrics_address`. The wrapper scrapes the same
 /// address and merges the samples into the scalo registry, so it stays on
-/// loopback rather than being published. Hard-coding it here instead left that
-/// config key accepted, validated and inert.
+/// loopback rather than being published.
 #[must_use]
 pub fn generate_observability_yaml(address: &str) -> Value {
     let mut metrics_source = Mapping::new();
@@ -1166,7 +1165,7 @@ mod tests {
         // SERVICE_CONSUMER_OVERRIDES.
         assert!(text.contains("enable.auto.commit: \"true\""));
         assert!(text.contains("statistics.interval.ms: \"1000\""));
-        // Removed settings -- back to librdkafka defaults
+        // Left to librdkafka's defaults
         assert!(!text.contains("queued.max.messages.kbytes"));
         assert!(!text.contains("socket.receive.buffer.bytes"));
         assert!(!text.contains("fetch.max.bytes"));
@@ -1846,7 +1845,7 @@ mod tests {
         assert!(text.contains("statistics.interval.ms: \"1000\""));
         // Service-specific override: producer queue cap
         assert!(text.contains("queue.buffering.max.kbytes: \"262144\""));
-        // Removed settings -- back to librdkafka defaults
+        // Left to librdkafka's defaults
         assert!(!text.contains("batch.size"));
         assert!(!text.contains("batch.num.messages"));
         // The pipeline's record ceiling, not librdkafka's 1,000,000 default.

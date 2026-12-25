@@ -9,11 +9,8 @@
 //! Merge Vector's `internal_metrics` into the scalo registry.
 //!
 //! Vector exports its own counters through a `prometheus_exporter` sink on
-//! `metrics.vector_metrics_address`. Nothing scraped that address, so
-//! `vector_*` reached neither `/metrics` nor the OTLP push, and the wrapper's
-//! own throughput counters read 0 while events flowed.
-//!
-//! This module closes that: a background task GETs the exporter on scalo's
+//! `metrics.vector_metrics_address`, which the wrapper's throughput counters
+//! are derived from. A background task GETs the exporter on scalo's
 //! metrics interval, parses the text exposition, and re-registers every sample
 //! on the global `metrics` recorder that scalo's `MetricsManager` owns. From
 //! there `vector_*` rides the normal app path -- the `/metrics` scrape and the

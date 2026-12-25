@@ -330,11 +330,8 @@ async fn run_transform_service(
     // Helm-time guard only knows about our own sink.buffer.
     warn_if_disk_buffer_is_ephemeral(&config_dir, &config.vector);
 
-    // Wrapper metrics register on the runtime's MetricsManager -- the
-    // runtime already owns the global recorder and the /metrics HTTP
-    // server. We do NOT create a second MetricsManager or HTTP server
-    // here (previous double-init bound the same port twice and split
-    // metrics across two registries).
+    // The runtime's MetricsManager owns the global recorder and the /metrics
+    // server: a second one would bind the same port and split the metrics.
     let metrics = Arc::new(WrapperMetrics::register(&runtime.metrics, COMMIT));
 
     // Drive the lifecycle-state gauge from lifecycle transitions

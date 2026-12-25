@@ -452,7 +452,7 @@ impl Reloader {
 ///
 /// On a file change or a SIGHUP:
 ///
-/// 1. Re-load config (if big-dial config changed)
+/// 1. Load the config from its file again
 /// 2. Classify the change (safe vs unsafe)
 /// 3. If safe: assemble and validate beside the config dir, swap it in, SIGHUP
 ///    Vector, and read Vector's reload counters for whether it applied the
