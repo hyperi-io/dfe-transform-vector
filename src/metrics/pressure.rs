@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use scalo::memory::MemoryGuard;
 use scalo::scaling::{KAFKA_LAG_COMPONENT, ScalingComponent, ScalingPressure};
+use tracing::warn;
 
 use super::scrape::Derived;
 use crate::config::Config;
@@ -56,6 +57,12 @@ impl PressureFeed {
     pub fn new(pressure: Arc<ScalingPressure>, memory: Arc<MemoryGuard>, config: &Config) -> Self {
         let commit_interval = (!config.source.transport.is_direct())
             .then(|| Duration::from_millis(config.source.commit_interval_ms.into()));
+        if commit_interval.is_some() && !config.source.topic_lag_metric {
+            warn!(
+                "source.topic_lag_metric is false, so Vector reports no lag and a backlog on \
+                 the source topics never raises scaling_pressure"
+            );
+        }
         Self {
             pressure,
             memory,
@@ -64,14 +71,19 @@ impl PressureFeed {
         }
     }
 
+    /// Feed the process's memory, which no exposition from Vector carries.
+    pub fn observe_memory(&self) {
+        self.pressure
+            .set_memory(self.memory.current_bytes(), self.memory.limit_bytes());
+    }
+
     /// Feed one exposition's totals, carried across Vector restarts.
     ///
     /// A healthy consumer's committed lag is what it read since the last commit,
     /// so that much comes off before the rest counts as waiting. The first
     /// exposition has no intake rate, and feeds no lag.
     pub fn observe(&mut self, derived: &Derived, now: Instant) {
-        self.pressure
-            .set_memory(self.memory.current_bytes(), self.memory.limit_bytes());
+        self.observe_memory();
         self.pressure
             .set_component(BUFFER_COMPONENT, derived.buffer_fill);
         let Some(commit_interval) = self.commit_interval else {
@@ -100,42 +112,55 @@ mod tests {
     use super::*;
     use crate::config::loader::Transport;
 
-    /// A feed on a guard that reads nothing but its own reservations.
-    fn feed(config: &Config) -> (PressureFeed, Arc<ScalingPressure>) {
+    /// A feed on a guard that reads nothing but its own reservations, `held`
+    /// per cent of its limit.
+    fn feed(config: &Config, held: u64) -> (PressureFeed, Arc<ScalingPressure>) {
+        const LIMIT: u64 = 1_000;
         let pressure = Arc::new(ScalingPressure::new(
             ScalingPressureConfig::default(),
             scaling_components(config),
         ));
         let memory = Arc::new(MemoryGuard::with_usage_source(
             MemoryGuardConfig {
-                limit_bytes: 1 << 40,
+                limit_bytes: LIMIT,
                 ..MemoryGuardConfig::default()
             },
             UsageSource::Reservations,
         ));
+        memory.add_bytes(LIMIT / 100 * held);
         (
             PressureFeed::new(Arc::clone(&pressure), memory, config),
             pressure,
         )
     }
 
+    /// The memory gate closes while Vector's exporter answers nothing.
+    #[test]
+    fn memory_raises_the_pressure_with_no_exposition() {
+        let (feed, pressure) = feed(&Config::default(), 90);
+        feed.observe_memory();
+        assert!((pressure.calculate() - 100.0).abs() < f64::EPSILON);
+    }
+
     /// Two expositions 15 s apart at 20,000 records a second, so 100,000 of the
     /// uncommitted records are one default commit interval of intake.
     #[test]
     fn pressure_counts_what_waits_past_one_commit_interval_of_intake() {
-        for (transport, lag, buffer_fill, low, high) in [
-            (Transport::Bus, 0.0, 0.0, 0.0, 0.0),
+        for (transport, lag, buffer_fill, memory, low, high) in [
+            (Transport::Bus, 0.0, 0.0, 0, 0.0, 0.0),
             // Healthy and busy.
-            (Transport::Bus, 100_000.0, 0.0, 0.0, 0.0),
-            (Transport::Bus, 150_000.0, 0.0, 49.0, 51.0),
-            (Transport::Bus, 1_000_000.0, 0.0, 100.0, 100.0),
-            (Transport::Bus, 100_000.0, 1.0, 29.0, 31.0),
-            (Transport::Direct, 0.0, 0.0, 0.0, 0.0),
-            (Transport::Direct, 0.0, 1.0, 100.0, 100.0),
+            (Transport::Bus, 100_000.0, 0.0, 0, 0.0, 0.0),
+            (Transport::Bus, 150_000.0, 0.0, 0, 49.0, 51.0),
+            (Transport::Bus, 1_000_000.0, 0.0, 0, 100.0, 100.0),
+            (Transport::Bus, 100_000.0, 1.0, 0, 29.0, 31.0),
+            // Past the memory gate, with nothing waiting.
+            (Transport::Bus, 0.0, 0.0, 90, 100.0, 100.0),
+            (Transport::Direct, 0.0, 0.0, 0, 0.0, 0.0),
+            (Transport::Direct, 0.0, 1.0, 0, 100.0, 100.0),
         ] {
             let mut config = Config::default();
             config.source.transport = transport;
-            let (mut feed, pressure) = feed(&config);
+            let (mut feed, pressure) = feed(&config, memory);
             let start = Instant::now();
             for (seconds, received) in [(0, 0.0), (15, 300_000.0)] {
                 let derived = Derived {
@@ -150,7 +175,7 @@ mod tests {
             let value = pressure.calculate();
             assert!(
                 (low..=high).contains(&value),
-                "{transport:?}, lag {lag}, buffer {buffer_fill}: {value}"
+                "{transport:?}, lag {lag}, buffer {buffer_fill}, memory {memory}: {value}"
             );
         }
     }

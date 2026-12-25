@@ -112,7 +112,7 @@ flowchart TB
 4. The return listener pushes the records to `sink.endpoint`, or sends one over the next stage's size ceiling to the DLQ.
 5. The intake answers its sender once the next hop has the records.
 
-With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One a transform errors on comes back from Vector's sink wrapped under a key the supervisor makes at start, so no sender can write one, and the return listener sends it to the DLQ.
+With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One a transform errors on comes back from Vector's sink wrapped under a random key, so no sender can write one, and the return listener sends it to the DLQ. The key is kept in `vector.data_dir`, so a failed record left in a disk buffer is still known after a restart. With a bus sink the intake's rejects go to the files and a transform's failures to `sink.dlq_topic`.
 
 ## Interfaces
 
@@ -144,11 +144,17 @@ Both listeners are built armed, so a push is held until the pipeline releases it
 
 Only the intake sheds under memory pressure. The return leg drains everything the intake holds, so shedding it would stall the stage until the holds expired into duplicates. Both listeners lease held bytes on the runtime's memory guard.
 
-A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode, a run Vector rejects for good (its answer names no record) and a record the next stage dead-letters. With the DLQ off each is dropped and counted, an oversize record under `reason="too_large"` and the rest under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
+A parsed event can take many times the memory of its payload, so the intake splits a batch into pushes that each parse to at most a seventh of the memory guard's limit. The guard takes 85% of the pod's limit, so that is 62 MiB in the contract's 512 MiB pod. A record over that by itself goes to the DLQ unparsed, with its size in the reason.
+
+An ordinary log event reaches that near 5 MiB, and one that is mostly text later. Raise the pod's memory limit to carry larger ones. The intake still rejects a push over 16 MiB, and an event holding over 990,000 values goes to the DLQ because the return listener takes no more.
+
+A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode and a run Vector rejects for good (its answer names no record). A record the next stage's listener rejects is held and retried, because scalo's gRPC client doesn't say whether the rejection can clear.
+
+With the DLQ off, an oversize record is dropped and counted under `reason="too_large"`. One nested too deep, holding too many values or too large once parsed, and a run Vector rejects, are dropped and counted under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
 
 ## Key metrics
 
-Read these from `:9090/metrics`:
+The supervisor serves these on `:9090/metrics`, beside Vector's `vector_*`.
 
 | Metric | Healthy when |
 |---|---|

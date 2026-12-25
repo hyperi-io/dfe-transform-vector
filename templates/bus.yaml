@@ -10,8 +10,8 @@
 # A DFE transform on the BUS transport: <source>_land -> transform -> <source>_load
 # ============================================================================
 #
-# The whole topology, in one file, so there is nothing to guess about what the
-# supervisor builds. Copy it, replace the `dfe_transform` step with your own,
+# The topology the supervisor builds, in one file. It leaves out the steps the
+# supervisor adds with `dlq.enabled`, which docs/internals.md lists. Copy it, replace the `dfe_transform` step with your own,
 # and you have the pipeline this app runs.
 #
 # WHAT YOU ACTUALLY AUTHOR. In a DFE deployment the supervisor GENERATES the

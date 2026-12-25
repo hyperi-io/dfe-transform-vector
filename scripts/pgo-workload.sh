@@ -206,7 +206,6 @@ sink:
 bridge:
   to_vector: "127.0.0.1:$((base + 1))"
   from_vector: "127.0.0.1:$((base + 2))"
-  batch_size: 500
 
 transforms:
   dir: "${WORK_DIR}/transforms"

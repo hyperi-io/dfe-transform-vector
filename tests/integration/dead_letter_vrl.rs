@@ -1,24 +1,28 @@
 // Project:   dfe-transform-vector
 // File:      tests/integration/dead_letter_vrl.rs
-// Purpose:   The size cap's dead letter remap, run through Vector's own VRL
+// Purpose:   The dead letter remaps, run through Vector's own VRL
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The remap that turns a record over the producer's ceiling into scalo's DLQ
-//! entry, run through `vector vrl` so the program is the one the assembler
-//! writes and the VRL is Vector's.
+//! The remaps that turn a record over the producer's ceiling, and one that failed
+//! its transform, into scalo's DLQ entry, run through `vector vrl` so the
+//! program is the one the assembler writes and the VRL is Vector's.
 //!
-//! Skips where no Vector binary is available.
+//! Skips where no Vector binary is available, and fails there under CI.
 
 use std::fs;
 use std::process::Command;
 
+use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::failed::{FAILED_DLQ_LABEL, FAILED_RETURN_LABEL, returned};
 use dfe_transform_vector::config::generate::{
-    SIZE_CAP_DLQ_LABEL, generate_sink_yaml, max_record_bytes,
+    DIRECT_BATCH_MAX_BYTES, SIZE_CAP_DLQ_LABEL, generate_sink_yaml, max_record_bytes,
 };
-use dfe_transform_vector::config::loader::{BridgeConfig, SinkConfig};
+use dfe_transform_vector::config::loader::{
+    BridgeConfig, Config, SinkConfig, SourceConfig, TransformConfig, Transport,
+};
 use scalo::dlq::DlqConfig;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -43,7 +47,11 @@ fn run_remap(sink: &SinkConfig, events: &[Value]) -> Vec<Value> {
     let program = yaml["transforms"][SIZE_CAP_DLQ_LABEL]["source"]
         .as_str()
         .expect("the remap source");
+    run_vrl(program, events)
+}
 
+/// Run `events` through the VRL `program`, one entry per event.
+fn run_vrl(program: &str, events: &[Value]) -> Vec<Value> {
     let dir = TempDir::new().expect("work dir");
     let (program_file, input_file) = (dir.path().join("dlq.vrl"), dir.path().join("in.json"));
     fs::write(&program_file, program).expect("write the program");
@@ -69,6 +77,151 @@ fn run_remap(sink: &SinkConfig, events: &[Value]) -> Vec<Value> {
         .filter(|line| line.starts_with('{'))
         .map(|line| serde_json::from_str(line).expect("an entry that is JSON"))
         .collect()
+}
+
+/// The program that takes failed records from a pipeline of one `remap`, with
+/// `max_payload_bytes` set where `cap` is.
+fn failure_program(source: SourceConfig, sink: SinkConfig, cap: Option<usize>) -> String {
+    let work = TempDir::new().expect("work dir");
+    let transforms = work.path().join("transforms");
+    fs::create_dir_all(&transforms).expect("transforms dir");
+    fs::write(
+        transforms.join("01.yaml"),
+        "transforms:\n  step:\n    type: remap\n    source: '.x = 1'\n",
+    )
+    .expect("transform file");
+    let label = if sink.transport.is_direct() {
+        FAILED_RETURN_LABEL
+    } else {
+        FAILED_DLQ_LABEL
+    };
+    let mut config = Config {
+        source,
+        sink,
+        transforms: TransformConfig {
+            dir: Some(transforms.to_string_lossy().into_owned()),
+            ..TransformConfig::default()
+        },
+        ..Config::default()
+    };
+    config.dlq.0.max_payload_bytes = cap.or(config.dlq.0.max_payload_bytes);
+    let assembled = work.path().join("config");
+    assembler::assemble(&config, &assembled).expect("assemble");
+    let yaml: Value =
+        scalo::yaml::from_path(assembled.join("90_sink.yaml"), scalo::yaml::Profile::Config)
+            .expect("the assembled sink file");
+    yaml["transforms"][label]["source"]
+        .as_str()
+        .expect("the remap source")
+        .to_owned()
+}
+
+fn bus_source(topics: &[&str]) -> SourceConfig {
+    SourceConfig {
+        brokers: vec!["kafka:9092".into()],
+        topics: topics.iter().map(ToString::to_string).collect(),
+        group_id: "g".into(),
+        ..SourceConfig::default()
+    }
+}
+
+/// `record` as Vector's `dropped` output hands it over.
+fn failed(mut record: Value) -> Value {
+    record["metadata"] = json!({"dropped": {"reason": "error", "message": "it broke"}});
+    record
+}
+
+/// A failed record names the topic it was read from, which a transform may have
+/// replaced with whatever the record held. One literal source topic needs no
+/// record to say it.
+#[test]
+fn a_failed_records_destination_is_a_topic_name_whatever_the_record_holds() {
+    common::skip_if_no_vector!();
+    let long = "t".repeat(249);
+    let from_the_record = [
+        (json!("a_land"), "a_land"),
+        (json!("t".repeat(9_000)), long.as_str()),
+        (json!(""), "syslog_load"),
+        (Value::Null, "syslog_load"),
+        (json!({"not": "a topic"}), "syslog_load"),
+    ];
+    let sources: [(&[&str], &[(Value, &str)]); 3] = [
+        (&["a_land", "b_land"], &from_the_record),
+        (&["^.*_land"], &from_the_record),
+        (&["a_land"], &[(json!("changed"), "a_land")]),
+    ];
+
+    for (topics, cases) in sources {
+        let program = failure_program(bus_source(topics), json_sink(), None);
+        let events: Vec<Value> = cases
+            .iter()
+            .map(|(topic, _)| failed(json!({"topic": topic, "id": 1})))
+            .collect();
+
+        let entries = run_vrl(&program, &events);
+
+        assert_eq!(entries.len(), events.len());
+        for (entry, (_, destination)) in entries.iter().zip(cases) {
+            assert_eq!(entry["destination"], *destination, "{topics:?}: {entry}");
+        }
+    }
+}
+
+/// A failed record over the cap leaves its head under `_raw`, and the header
+/// fields copied beside it take their bytes from the cap.
+#[test]
+fn a_failed_record_over_the_cap_is_cut_to_it() {
+    common::skip_if_no_vector!();
+    let program = failure_program(bus_source(&["a_land"]), json_sink(), Some(CAP));
+    let record = json!({"_org_id": "acme", "blob": "x".repeat(100)});
+    let original = record.to_string().len();
+
+    let entries = run_vrl(&program, &[failed(record)]);
+
+    let entry = &entries[0];
+    assert_eq!(entry["_org_id"], "acme", "{entry}");
+    assert_eq!(entry["truncated"], true, "{entry}");
+    assert_eq!(entry["original_bytes"], original, "{entry}");
+    assert_eq!(entry["_raw_encoding"], "base64", "{entry}");
+    assert_eq!(
+        entry["_raw"].as_str().map(str::len),
+        Some(base64_len(CAP - 6))
+    );
+    assert!(entry.get("_json").is_none(), "{entry}");
+}
+
+/// On the direct transport a failed record goes back to the bridge whole, and
+/// one past half a sink batch goes back as its head with the size it was.
+#[test]
+fn a_failed_record_goes_back_to_the_bridge_within_its_limit() {
+    common::skip_if_no_vector!();
+    let limit = usize::try_from(DIRECT_BATCH_MAX_BYTES / 2).expect("a limit that fits");
+    let direct = SinkConfig {
+        transport: Transport::Direct,
+        endpoint: "http://loader:6000".into(),
+        ..SinkConfig::default()
+    };
+    let program = failure_program(bus_source(&["a_land"]), direct, None);
+    let (small, large) = (json!({"id": 1}), json!({"blob": "x".repeat(limit)}));
+    let sizes = [&small, &large].map(|record| record.to_string().len());
+
+    let entries = run_vrl(&program, &[failed(small), failed(large)]);
+
+    let back: Vec<_> = entries
+        .iter()
+        .map(|entry| returned(entry.to_string().as_bytes()).expect("a returned record"))
+        .collect();
+    assert_eq!(back[0].body.len(), base64_len(sizes[0]));
+    assert!(!back[0].reason.contains("cut from"), "{}", back[0].reason);
+    assert_eq!(back[1].body.len(), base64_len(limit));
+    assert!(
+        back[1]
+            .reason
+            .ends_with(&format!("(cut from {} bytes)", sizes[1])),
+        "{}",
+        back[1].reason
+    );
+    assert!(back.iter().all(|entry| entry.destination == "a_land"));
 }
 
 fn json_sink() -> SinkConfig {

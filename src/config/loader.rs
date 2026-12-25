@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use scalo::SensitiveString;
 use scalo::cli::CommonArgs;
+use scalo::grippo::strmatch::StrMatcher;
 use scalo::kafka_config::{KafkaSource, ServiceRole};
 use scalo::tls::{CryptoProfile, TrustChoice};
 use scalo::transport::{AcknowledgementsConfig, KafkaConfig};
@@ -124,18 +125,6 @@ pub struct TlsConfig {
     /// A named widening of `profile` for a broker the profile alone can't
     /// reach, as scalo's `tls.exception`.
     pub exception: Option<scalo::tls::TlsException>,
-    /// Removed: `ca_paths`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_ca_cert_file")]
-    #[schemars(skip)]
-    pub ca_cert_file: (),
-    /// Removed: `client_cert_path`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_cert_file")]
-    #[schemars(skip)]
-    pub cert_file: (),
-    /// Removed: `client_key_path`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_key_file")]
-    #[schemars(skip)]
-    pub key_file: (),
 }
 
 impl TlsConfig {
@@ -170,45 +159,6 @@ where
         OneOrMany::One(path) => vec![path],
         OneOrMany::Many(paths) => paths,
     })
-}
-
-fn removed_ca_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.ca_cert_file was removed: list the CA file in tls.ca_paths, with tls.trust: bundle",
-    )
-}
-
-fn removed_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.cert_file was removed: use tls.client_cert_path",
-    )
-}
-
-fn removed_key_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.key_file was removed: use tls.client_key_path",
-    )
-}
-
-/// Fail the load with `message` whenever a removed key is present.
-fn refuse_removed_key<'de, D>(deserializer: D, message: &str) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde::de::IgnoredAny::deserialize(deserializer)?;
-    Err(<D::Error as serde::de::Error>::custom(message))
 }
 
 /// Message decoding configuration.
@@ -247,13 +197,6 @@ impl Default for DecodingConfig {
 /// - `logging.*` -- tracing subscriber configured at startup
 /// - `reload.poll_interval_secs` -- captured at reload loop start
 /// - `dlq.*` -- the bridge's dead-letter queue is spawned at startup
-///
-/// **Read by nothing in this process:**
-/// - `scaling.pressure_threshold` -- no reader. Scale-out is driven by the
-///   chart's KEDA ScaledObject (CPU, plus any trigger a deployment adds),
-///   gated by the subprocess circuit in [`crate::metrics::spawn_circuit_gate_task`].
-///   scalo's runtime reads its own `scaling.enabled` and
-///   `scaling.memory_gate_threshold` from the cascade, not this key.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -283,8 +226,6 @@ pub struct Config {
     pub metrics: MetricsConfig,
     /// Logging. **Requires restart** (subscriber configured at startup).
     pub logging: LoggingConfig,
-    /// KEDA scaling pressure. **Requires restart.**
-    pub scaling: ScalingConfig,
     /// Hot-reload configuration. **Requires restart** (poll interval captured at start).
     pub reload: ReloadConfig,
     /// Where a record that fails, or that the next stage would refuse for
@@ -296,9 +237,12 @@ pub struct Config {
 ///
 /// The direct transport's bridge writes through it, by default to NDJSON files
 /// under `/var/spool/scalo/dlq`, which the deployment contract declares
-/// writable. On the bus Vector writes dead letters to `sink.dlq_topic`, and
-/// only `enabled` and `max_payload_bytes` apply. With `enabled: false` a failed
-/// record is not kept, and an oversize one is dropped and counted on
+/// writable. Where they can't be written, a direct run doesn't start. On the
+/// bus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and
+/// `max_payload_bytes` apply. With `source.transport: direct` and a bus sink,
+/// what the intake rejects goes to the files. With `enabled: false` a failed
+/// record is passed on unchanged unless its transform sets `drop_on_error: true`,
+/// and an oversize one is dropped and counted on
 /// `pipeline_dead_letters_dropped_total`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
@@ -418,6 +362,14 @@ fn validate_loopback_bind(field: &str, value: &str) -> Result<()> {
              pod only"
         ))),
     }
+}
+
+/// Whether a `source.topics` entry reads `topic`. librdkafka takes an entry
+/// that starts with `^` as a regex.
+fn subscribes(source: &str, topic: &str) -> bool {
+    source == topic
+        || (source.starts_with('^')
+            && StrMatcher::new(source).is_ok_and(|regex| regex.is_match_str(topic)))
 }
 
 /// Reject a topic name Kafka would not accept: 1 to 249 bytes of
@@ -561,9 +513,10 @@ pub struct SinkConfig {
     /// Output topic name. On the direct transport it is still the routing key
     /// the downstream stage picks its table by, so a source keeps its name.
     pub topic: String,
-    /// Topic a record over the producer's size ceiling is dead-lettered to on
-    /// the bus transport, as a DLQ envelope the loader reads. Unused on direct,
-    /// where the bridge's `dlq` holds it, and while `dlq.enabled` is false.
+    /// Topic the bus transport dead-letters to, as a DLQ envelope the loader
+    /// reads: a record a transform errors on, or one over the producer's size
+    /// ceiling. Unused on direct, where the bridge's `dlq` holds them, and while
+    /// `dlq.enabled` is false.
     pub dlq_topic: String,
     /// Event field path for Kafka partition key (e.g., ".org_id").
     pub key_field: String,
@@ -769,16 +722,6 @@ pub struct VectorConfig {
     pub version: String,
     /// Version check mode: strict, warn, disabled.
     pub version_check: String,
-    /// Where the Vector binary comes from. `preshipped` is the only value the
-    /// runtime can honour.
-    ///
-    /// This process never acquires a binary: it runs [`binary`](Self::binary)
-    /// and nothing else, so `validate()` rejects any other value rather than
-    /// let the config claim a source it doesn't use.
-    ///
-    /// To run a different Vector, point [`binary`](Self::binary) at it and set
-    /// [`version`](Self::version) to match.
-    pub version_source: String,
 }
 
 impl Default for VectorConfig {
@@ -792,7 +735,6 @@ impl Default for VectorConfig {
             log_level: "info".to_string(),
             version: crate::deployment::VECTOR_VERSION.to_string(),
             version_check: "strict".to_string(),
-            version_source: "preshipped".to_string(),
         }
     }
 }
@@ -872,26 +814,6 @@ impl Default for ReloadConfig {
         Self {
             enabled: true,
             poll_interval_secs: 30,
-        }
-    }
-}
-
-/// KEDA scaling pressure configuration.
-///
-/// Present for parity with the `scaling:` block every DFE service accepts.
-/// Nothing in this process reads it -- see the "read by nothing" note on
-/// [`Config`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct ScalingConfig {
-    /// Scaling pressure threshold (0.0-1.0). Range-checked, not consumed.
-    pub pressure_threshold: f64,
-}
-
-impl Default for ScalingConfig {
-    fn default() -> Self {
-        Self {
-            pressure_threshold: 0.8,
         }
     }
 }
@@ -1030,18 +952,9 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "VECTOR_VERSION_CHECK") {
             self.vector.version_check = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "VECTOR_VERSION_SOURCE") {
-            self.vector.version_source = v;
-        }
-
         // Metrics
         if let Some(v) = flat_env::flat_env_string(prefix, "METRICS_ADDRESS") {
             self.metrics.address = v;
-        }
-
-        // Scaling
-        if let Some(v) = flat_env::flat_env_parsed::<f64>(prefix, "SCALING_PRESSURE_THRESHOLD") {
-            self.scaling.pressure_threshold = v;
         }
     }
 }
@@ -1066,7 +979,8 @@ impl Config {
     ///   1. CLI args (handled by caller)
     ///   2. Flat env overrides (`DFE_TRANSFORM_VECTOR_SOURCE_BROKERS`, etc.)
     ///   3. Env vars with `__` nesting (`DFE_TRANSFORM_VECTOR_SOURCE__BROKERS`)
-    ///   4. The file `config_path` names, which is the whole config: scalo reads no
+    ///   4. The file `config_path` names, from `--config` or
+    ///      `DFE_TRANSFORM_VECTOR_CONFIG`, which is the whole config: scalo reads no
     ///      standard location and no `.env` beside it
     ///   5. With no `config_path`: `.env` in the working directory, never a parent's,
     ///      then scalo's `settings.yaml` locations
@@ -1158,8 +1072,6 @@ impl Config {
     /// Returns [`crate::Error::Validation`] naming the first field that is empty, out of range or inconsistent with the rest of the config.
     #[allow(clippy::too_many_lines, reason = "one flat sequence of field checks")]
     pub fn validate(&self) -> Result<()> {
-        super::kafka_defaults::check_central_file().map_err(crate::Error::Validation)?;
-
         // Pipeline
         if self.pipeline.name.is_empty() {
             return Err(crate::Error::Validation(
@@ -1171,6 +1083,9 @@ impl Config {
         // the result onward, or the reverse.
         let direct_in = self.source.transport.is_direct();
         let direct_out = self.sink.transport.is_direct();
+        if !(direct_in && direct_out) {
+            super::kafka_defaults::check_central_file().map_err(crate::Error::Validation)?;
+        }
         self.validate_bridge(direct_in, direct_out)?;
 
         // Source. Structural problems refuse. A valid config with no topics is a
@@ -1192,35 +1107,33 @@ impl Config {
         }
         Self::validate_sasl("source.sasl", &self.source.sasl)?;
         Self::validate_tls("source.tls", &self.source.tls)?;
-        Self::validate_librdkafka_options(
-            "source",
-            &self.source.librdkafka_options,
-            &super::generate::derived_source_options(&self.source),
-        )?;
+        let derived = super::generate::derived_source_options(&self.source);
+        Self::validate_librdkafka_options("source", &self.source.librdkafka_options, &derived)?;
         if !direct_in {
+            let layers = super::generate::source_librdkafka_layers(&self.source);
             let mut client = super::generate::kafka_client_config(
                 &self.source.brokers,
                 &self.source.sasl,
                 &self.source.tls,
-                &self.source.librdkafka_options,
+                &Self::validate_layers("source", layers, &derived)?,
             );
             client.allow_insecure_transport = self.source.allow_insecure_transport;
             Self::validate_kafka_floor("source", &client)?;
-        }
 
-        // Offsets stored at fetch rather than after the sink acknowledges are
-        // committed for records a crashed pod never produced. Every layer of
-        // the consumer options counts, the shared profile included.
-        if let Some(value) = super::generate::source_librdkafka_layers(&self.source)
-            .get("enable.auto.offset.store")
-            .filter(|v| librdkafka_true(v))
-        {
-            return Err(crate::Error::Validation(format!(
-                "the source consumer's enable.auto.offset.store is '{value}', from \
-                 source.librdkafka_options or the shared librdkafka profile: Vector stores \
-                 offsets after the sink acknowledges, and letting librdkafka store them on \
-                 fetch silently drops records on an unclean shutdown"
-            )));
+            // Offsets stored at fetch rather than after the sink acknowledges are
+            // committed for records a crashed pod never produced. Every layer of
+            // the consumer options counts, the shared profile included.
+            if let Some(value) = super::generate::source_librdkafka_layers(&self.source)
+                .get("enable.auto.offset.store")
+                .filter(|v| librdkafka_true(v))
+            {
+                return Err(crate::Error::Validation(format!(
+                    "the source consumer's enable.auto.offset.store is '{value}', from \
+                     source.librdkafka_options or the shared librdkafka profile: Vector stores \
+                     offsets after the sink acknowledges, and letting librdkafka store them on \
+                     fetch silently drops records on an unclean shutdown"
+                )));
+            }
         }
 
         // Source codec
@@ -1278,22 +1191,33 @@ impl Config {
                     ));
                 }
                 validate_topic_name("sink.dlq_topic", &self.sink.dlq_topic)?;
+                // A dead letter read back fails again, inside a larger one.
+                if !direct_in
+                    && self
+                        .source
+                        .topics
+                        .iter()
+                        .any(|source| subscribes(source, &self.sink.dlq_topic))
+                {
+                    return Err(crate::Error::Validation(format!(
+                        "sink.dlq_topic is {}, which source.topics reads: name a topic of its own",
+                        self.sink.dlq_topic
+                    )));
+                }
             }
         }
         Self::validate_sasl("sink.sasl", &self.sink.sasl)?;
         Self::validate_tls("sink.tls", &self.sink.tls)?;
         Self::validate_buffer(&self.sink.buffer)?;
-        Self::validate_librdkafka_options(
-            "sink",
-            &self.sink.librdkafka_options,
-            &super::generate::derived_sink_options(&self.sink),
-        )?;
+        let derived = super::generate::derived_sink_options(&self.sink);
+        Self::validate_librdkafka_options("sink", &self.sink.librdkafka_options, &derived)?;
         if !direct_out {
+            let layers = super::generate::sink_librdkafka_layers(&self.sink);
             let mut client = super::generate::kafka_client_config(
                 &self.sink.brokers,
                 &self.sink.sasl,
                 &self.sink.tls,
-                &self.sink.librdkafka_options,
+                &Self::validate_layers("sink", layers, &derived)?,
             );
             client.allow_insecure_transport = self.sink.allow_insecure_transport;
             Self::validate_kafka_floor("sink", &client)?;
@@ -1345,19 +1269,6 @@ impl Config {
             )));
         }
 
-        // `spawn_vector` runs `vector.binary` and nothing resolves or downloads
-        // one, so any other source would quietly get the pre-shipped binary.
-        if self.vector.version_source.trim() != "preshipped" {
-            return Err(crate::Error::Validation(format!(
-                "vector.version_source must be 'preshipped', got '{}'. This \
-                 process runs vector.binary and never acquires one, so any \
-                 other source would silently resolve to the pre-shipped \
-                 binary. Point vector.binary at the Vector you want and set \
-                 vector.version to match.",
-                self.vector.version_source
-            )));
-        }
-
         // Logging level and format reach scalo's logger via
         // `fill_common_args`, which parses them and aborts startup on a bad
         // value. Catch it here so the message names the config key.
@@ -1397,14 +1308,6 @@ impl Config {
             ));
         }
 
-        // Scaling pressure threshold must be in [0.0, 1.0]
-        if !(0.0..=1.0).contains(&self.scaling.pressure_threshold) {
-            return Err(crate::Error::Validation(format!(
-                "scaling.pressure_threshold must be between 0.0 and 1.0, got {}",
-                self.scaling.pressure_threshold
-            )));
-        }
-
         Ok(())
     }
 
@@ -1420,6 +1323,40 @@ impl Config {
         options: &BTreeMap<String, String>,
         derived: &[(&str, &str)],
     ) -> Result<()> {
+        Self::refuse_credentials(side, &format!("{side}.librdkafka_options"), options)?;
+        for (key, owner) in derived {
+            if options.contains_key(*key) {
+                return Err(crate::Error::Validation(format!(
+                    "{side}.librdkafka_options sets '{key}', which is derived from \
+                     {owner} and overwritten when the Vector config is generated. \
+                     Set it through {owner}, or remove the librdkafka_options entry."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The options of `layers` that reach Vector as set: all but the `derived`
+    /// ones, which the generator overwrites.
+    ///
+    /// `librdkafka_options` is checked before this, so a credential still in
+    /// the layers is the shared profile's.
+    fn validate_layers(
+        side: &str,
+        mut layers: BTreeMap<String, String>,
+        derived: &[(&str, &str)],
+    ) -> Result<BTreeMap<String, String>> {
+        layers.retain(|key, _| !derived.iter().any(|(owned, _)| owned == key));
+        Self::refuse_credentials(side, "the shared librdkafka profile", &layers)?;
+        Ok(layers)
+    }
+
+    /// Refuse a credential among `options`, naming where they are set as `from`.
+    fn refuse_credentials(
+        side: &str,
+        from: &str,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
         for key in options.keys() {
             let lower = key.to_ascii_lowercase();
             if lower.contains("password")
@@ -1428,18 +1365,9 @@ impl Config {
                 || lower == "sasl.oauthbearer.config"
             {
                 return Err(crate::Error::Validation(format!(
-                    "{side}.librdkafka_options sets '{key}', which carries a credential in plain \
+                    "{from} sets '{key}', which carries a credential in plain \
                      text. Set the SASL credential in {side}.sasl, which reaches Vector as a \
                      secret reference, and keep key material in a file the tls block names."
-                )));
-            }
-        }
-        for (key, owner) in derived {
-            if options.contains_key(*key) {
-                return Err(crate::Error::Validation(format!(
-                    "{side}.librdkafka_options sets '{key}', which is derived from \
-                     {owner} and overwritten when the Vector config is generated. \
-                     Set it through {owner}, or remove the librdkafka_options entry."
                 )));
             }
         }
@@ -1455,7 +1383,8 @@ impl Config {
         super::generate::kafka_floor(client).map_err(|e| {
             crate::Error::Validation(format!(
                 "{side} Kafka client refused ({side}.sasl and {side}.tls set its \
-                 security_protocol and sasl_mechanism): {e}"
+                 security_protocol and sasl_mechanism, and {side}.librdkafka_options and the \
+                 shared librdkafka profile its librdkafka_overrides): {e}"
             ))
         })
     }

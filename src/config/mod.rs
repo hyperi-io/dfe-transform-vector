@@ -12,8 +12,9 @@
 //!   1. CLI args (--config, --log-level, etc.)
 //!   2. Environment variables (`DFE_TRANSFORM_VECTOR_*`)
 //!   3. `./.env` in the working directory, never a parent's, read only when
-//!      `--config` names no file
-//!   4. Config file specified by `--config`, else scalo's `settings.yaml` locations
+//!      no file is named
+//!   4. Config file `--config` or `DFE_TRANSFORM_VECTOR_CONFIG` names, else
+//!      scalo's `settings.yaml` locations
 //!   5. Hard-coded defaults
 
 pub mod assembler;
@@ -30,6 +31,6 @@ pub mod wiring;
 
 pub use loader::{
     BatchConfig, BridgeConfig, BufferConfig, Config, DecodingConfig, LoggingConfig, MetricsConfig,
-    PipelineConfig, ReloadConfig, SaslConfig, SaslMechanism, ScalingConfig, SinkConfig,
-    SourceConfig, TlsConfig, TransformConfig, Transport, VectorConfig,
+    PipelineConfig, ReloadConfig, SaslConfig, SaslMechanism, SinkConfig, SourceConfig, TlsConfig,
+    TransformConfig, Transport, VectorConfig,
 };

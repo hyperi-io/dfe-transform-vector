@@ -17,7 +17,10 @@
 //! Nothing here applies while `dlq.enabled` is false.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -41,14 +44,74 @@ pub const FAILED_DLQ_LABEL: &str = "dfe_failed_dlq";
 /// direct transport.
 pub const FAILED_RETURN_LABEL: &str = "dfe_failed_return";
 
-/// The key a returned record sits under, with a random suffix made once a
-/// process so no sender can write a record the bridge takes for one.
-static RETURNED_KEY: LazyLock<String> =
-    LazyLock::new(|| format!("_dfe_dead_letter_{}", Uuid::new_v4().simple()));
+/// The key a returned record sits under, with a random suffix so no sender can
+/// write a record the bridge takes for one.
+static RETURNED_KEY: OnceLock<String> = OnceLock::new();
+
+/// What [`RETURNED_KEY`] starts with, before 32 hex digits.
+const RETURNED_KEY_PREFIX: &str = "_dfe_dead_letter_";
+
+/// The file under `vector.data_dir` that keeps [`RETURNED_KEY`].
+const RETURNED_KEY_FILE: &str = "dead-letter-key";
+
+/// The longest reason a dead letter gives, in characters. A VRL error quotes
+/// the whole value it failed on.
+const REASON_MAX_CHARS: usize = 1024;
+
+/// The longest topic name Kafka takes.
+const TOPIC_MAX_CHARS: usize = 249;
 
 /// The most bytes of a failed record the direct transport carries back, half a
 /// sink batch so its base64 stays under what the bridge's listener takes.
 const RETURNED_MAX_BYTES: u64 = DIRECT_BATCH_MAX_BYTES / 2;
+
+/// The key in use, made here where [`keep_key`] kept none.
+fn returned_key() -> &'static str {
+    RETURNED_KEY.get_or_init(random_key)
+}
+
+fn random_key() -> String {
+    format!("{RETURNED_KEY_PREFIX}{}", Uuid::new_v4().simple())
+}
+
+/// Keep the returned records' key in `data_dir`, beside Vector's disk buffer, so
+/// a failed record still in that buffer is known after a restart.
+///
+/// Call it before the config is assembled, as a key already in use stays.
+///
+/// # Errors
+///
+/// The key can't be read or written, and lasts for this process alone.
+pub fn keep_key(data_dir: &Path) -> io::Result<()> {
+    let path = data_dir.join(RETURNED_KEY_FILE);
+    let key = match std::fs::read_to_string(&path) {
+        Ok(kept) if is_key(&kept) => kept,
+        Ok(_) => write_key(&path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => write_key(&path)?,
+        Err(e) => return Err(e),
+    };
+    let _ = RETURNED_KEY.set(key);
+    Ok(())
+}
+
+fn is_key(kept: &str) -> bool {
+    kept.strip_prefix(RETURNED_KEY_PREFIX)
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Write a new key to `path`, readable by this user alone.
+fn write_key(path: &Path) -> io::Result<String> {
+    let key = random_key();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(key.as_bytes())?;
+    file.sync_all()?;
+    Ok(key)
+}
 
 /// The transforms that route failed records, and the input a sink gains.
 #[derive(Debug, Default)]
@@ -154,13 +217,19 @@ fn reroute_remaps(transforms: &mut [LoadedTransform], wiring: &WiringResult) -> 
 fn failure_vrl(config: &Config) -> String {
     let unknown = vrl_string(&config.sink.topic);
     let destination = match config.source.topics.as_slice() {
-        _ if config.source.transport.is_direct() => unknown,
-        [only] => vrl_string(only),
-        _ => format!("to_string(.topic) ?? {unknown}"),
+        _ if config.source.transport.is_direct() => format!("destination = {unknown}"),
+        [only] if !only.starts_with('^') => format!("destination = {}", vrl_string(only)),
+        // Many topics, or a `^` pattern: the record says which one it was read from.
+        // A transform can have replaced the topic Vector's source wrote.
+        _ => format!(
+            "destination = truncate(to_string(.topic) ?? \"\", limit: {TOPIC_MAX_CHARS})\n\
+             if destination == \"\" {{ destination = {unknown} }}"
+        ),
     };
     format!(
-        r#"destination = {destination}
+        r#"{destination}
 reason = "VRL runtime error: " + (to_string(.metadata.dropped.message) ?? "the transform failed")
+reason = truncate(reason, limit: {REASON_MAX_CHARS}, suffix: "...")
 del(.metadata.dropped)
 if .metadata == {{}} {{ del(.metadata) }}
 body = encode_json(.)
@@ -207,7 +276,7 @@ fn return_program(config: &Config) -> String {
          body = slice!(body, 0, {RETURNED_MAX_BYTES})\n}}\n\
          . = {{{key}: {{\"reason\": reason, \"destination\": destination, \
          \"body\": encode_base64(body)}}}}\n",
-        key = vrl_string(&RETURNED_KEY),
+        key = vrl_string(returned_key()),
     ));
     program
 }
@@ -226,7 +295,7 @@ pub struct Returned {
 /// The dead letter `payload` carries, or `None` for a record to deliver.
 #[must_use]
 pub fn returned(payload: &[u8]) -> Option<Returned> {
-    let key = RETURNED_KEY.as_str();
+    let key = returned_key();
     // Spares every delivered record a parse.
     if !payload.strip_prefix(b"{\"")?.starts_with(key.as_bytes()) {
         return None;
@@ -291,9 +360,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_record_under_this_process_s_key_is_a_returned_dead_letter() {
+    fn only_a_record_under_the_kept_key_is_a_returned_dead_letter() {
         const LETTER: &str = r#"{"reason":"why","destination":"t","body":"aGk="}"#;
-        let ours = format!(r#"{{"{}":{LETTER}}}"#, RETURNED_KEY.as_str());
+        let ours = format!(r#"{{"{}":{LETTER}}}"#, returned_key());
         assert_eq!(
             returned(ours.as_bytes()).map(|l| l.reason).as_deref(),
             Some("why")
@@ -307,5 +376,31 @@ mod tests {
         ] {
             assert!(returned(delivered.as_bytes()).is_none(), "{delivered}");
         }
+    }
+
+    #[test]
+    fn the_key_is_kept_beside_the_buffer_and_a_damaged_one_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(RETURNED_KEY_FILE);
+        std::fs::write(&path, "_dfe_dead_letter_cut").expect("a cut key");
+
+        keep_key(dir.path()).expect("the key is written");
+        let kept = std::fs::read_to_string(&path).expect("the kept key");
+        assert!(is_key(&kept), "{kept}");
+        assert_eq!(returned_key(), kept);
+
+        keep_key(dir.path()).expect("the key is read");
+        assert_eq!(std::fs::read_to_string(&path).expect("the kept key"), kept);
+        assert!(keep_key(&dir.path().join("missing")).is_err());
+
+        std::fs::remove_file(&path).expect("remove the key");
+        keep_key(dir.path()).expect("a new key is written");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

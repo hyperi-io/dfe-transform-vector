@@ -16,21 +16,22 @@
 //! transport is that the record makes it THROUGH Vector: the two loopback legs
 //! either speak Vector's protocol or they do not, and only Vector can say.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use dfe_transform_vector::bridge::{
-    Bridge, BridgeRuntime, intake_hold, return_hold, send_timeout_ms,
+    Bridge, BridgeRuntime, dead_letter_queue, intake_hold, return_hold, send_timeout_ms,
 };
 use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::failed;
 use dfe_transform_vector::config::loader::{
-    BridgeConfig, Config, MetricsConfig, PipelineConfig, SinkConfig, SourceConfig, TransformConfig,
-    Transport, VectorConfig,
+    BridgeConfig, BufferConfig, Config, MetricsConfig, PipelineConfig, SinkConfig, SourceConfig,
+    TransformConfig, Transport, VectorConfig,
 };
 use dfe_transform_vector::config::validate::{validate_args, vector_validate};
 use dfe_transform_vector::vector::spawn_vector;
+use scalo::compression::Compression;
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
@@ -41,11 +42,12 @@ use scalo::transport::vector_compat::proto::vector::vector_server::{
 use scalo::transport::vector_compat::proto::vector::{
     HealthCheckRequest, HealthCheckResponse, PushEventsRequest, PushEventsResponse, ServingStatus,
 };
-use scalo::transport::{TransportReceiver, TransportSender};
+use scalo::transport::{PayloadFormat, Record, RecordMeta, TransportReceiver, TransportSender};
 use scalo::worker::BatchEngine;
 use scalo::worker::engine::BatchProcessingConfig;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use tonic::transport::server::TcpIncoming;
 
 use crate::common;
 
@@ -273,6 +275,18 @@ async fn only_the_direct_end_binds_a_leg() {
     let _ = task.await;
 }
 
+/// A DLQ on files under `dir` alone.
+fn file_dlq(dir: &std::path::Path) -> scalo::dlq::DlqConfig {
+    scalo::dlq::DlqConfig {
+        mode: scalo::dlq::DlqMode::FileOnly,
+        file: scalo::dlq::FileDlqConfig {
+            path: dir.to_path_buf(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// A push client that gives up after `timeout_ms`.
 async fn pusher_with_timeout(listen: &str, timeout_ms: u64) -> GrpcTransport {
     let mut config = GrpcConfig::client(&format!("http://{listen}"));
@@ -281,19 +295,20 @@ async fn pusher_with_timeout(listen: &str, timeout_ms: u64) -> GrpcTransport {
 }
 
 /// A Vector `vector` source that answers every push it can decode with one
-/// status code (`Ok` takes it), and counts those pushes.
+/// status code (`Ok` takes it), and records how many events each held.
 struct StandInVector {
     code: tonic::Code,
-    pushes: Arc<AtomicUsize>,
+    pushes: Arc<Mutex<Vec<usize>>>,
 }
 
 #[tonic::async_trait]
 impl VectorService for StandInVector {
     async fn push_events(
         &self,
-        _request: tonic::Request<PushEventsRequest>,
+        request: tonic::Request<PushEventsRequest>,
     ) -> Result<tonic::Response<PushEventsResponse>, tonic::Status> {
-        self.pushes.fetch_add(1, Ordering::SeqCst);
+        let events = request.get_ref().events.len();
+        self.pushes.lock().expect("push log").push(events);
         if self.code == tonic::Code::Ok {
             return Ok(tonic::Response::new(PushEventsResponse {}));
         }
@@ -310,24 +325,25 @@ impl VectorService for StandInVector {
     }
 }
 
-/// Serve a [`StandInVector`] answering `code` on `addr`, and return its push
-/// count.
-async fn stand_in_vector(addr: &str, code: tonic::Code) -> Arc<AtomicUsize> {
-    let pushes = Arc::new(AtomicUsize::new(0));
-    // The bridge's client sends gzip, which Vector's source accepts.
+/// Serve a [`StandInVector`] answering `code`, and return its address and push
+/// log.
+async fn stand_in_vector(code: tonic::Code) -> (String, Arc<Mutex<Vec<usize>>>) {
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    // It reads no codec, so a compressed push fails.
     let service = VectorServer::new(StandInVector {
         code,
         pushes: Arc::clone(&pushes),
-    })
-    .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
-    let bind: std::net::SocketAddr = addr.parse().expect("stand-in address");
+    });
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("loopback address"))
+        .expect("bind the stand-in");
+    let addr = incoming.local_addr().expect("local addr").to_string();
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(service)
-            .serve(bind),
+            .serve_with_incoming(incoming),
     );
-    wait_for_port(addr).await;
-    pushes
+    wait_for_port(&addr).await;
+    (addr, pushes)
 }
 
 /// Vector's `vector` source answers `DataLoss` when a sink it feeds rejected the
@@ -349,17 +365,11 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
         // Inbound only: the far end of the push is the stand-in.
         config.sink.transport = Transport::Bus;
         config.sink.topic = "orders_load".into();
-        let pushes = stand_in_vector(&config.bridge.to_vector, code).await;
+        let (to_vector, pushes) = stand_in_vector(code).await;
+        config.bridge.to_vector = to_vector;
 
         let dlq_dir = work.path().join("dlq");
-        let dlq_config = scalo::dlq::DlqConfig {
-            mode: scalo::dlq::DlqMode::FileOnly,
-            file: scalo::dlq::FileDlqConfig {
-                path: dlq_dir.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let dlq_config = file_dlq(&dlq_dir);
         let dlq = scalo::dlq::Dlq::spawn(&dlq_config, DLQ_SERVICE, None, CancellationToken::new())
             .expect("file DLQ");
         let runtime = BridgeRuntime {
@@ -378,10 +388,10 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
             .send("orders_land", Bytes::from_static(br#"{"id":"stand-in"}"#))
             .await;
         let answered_after = started.elapsed();
-        let written = dead_letters_written(&dlq_dir, permanent).await;
+        let written = dead_letters_written(&dlq_dir, usize::from(permanent)).await;
         stop.cancel();
         let _ = task.await;
-        let pushes = pushes.load(Ordering::SeqCst);
+        let pushes = pushes.lock().expect("push log").len();
 
         if permanent {
             assert!(
@@ -467,14 +477,7 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
     let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
 
     let dlq_dir = work.path().join("dlq");
-    let dlq_config = scalo::dlq::DlqConfig {
-        mode: scalo::dlq::DlqMode::FileOnly,
-        file: scalo::dlq::FileDlqConfig {
-            path: dlq_dir.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let dlq_config = file_dlq(&dlq_dir);
     let dlq = scalo::dlq::Dlq::spawn(&dlq_config, DLQ_SERVICE, None, CancellationToken::new())
         .expect("file DLQ");
     let runtime = BridgeRuntime {
@@ -489,22 +492,26 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
     wait_for_port(&config.source.listen).await;
 
     let pusher = pusher_with_timeout(&config.source.listen, 0).await;
+    let long = format!(r#"{{"id":"long","n":"{}"}}"#, "x".repeat(5_000));
     let mut answers = Vec::new();
     for payload in [
         r#"{"id":"good","n":"1"}"#,
         r#"{"id":"vrl","n":"x"}"#,
+        &long,
         "{oops not json",
         r#"{"id":"abort","drop":true,"n":"1"}"#,
         FORGED[0],
         FORGED[1],
     ] {
-        let answer = pusher.send("orders_land", Bytes::from(payload)).await;
+        let answer = pusher
+            .send("orders_land", Bytes::from(payload.to_owned()))
+            .await;
         answers.push((payload, answer));
     }
 
     let mut received = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while received.len() < 3 && tokio::time::Instant::now() < deadline {
         if let Ok(batch) = loader.recv(10).await {
             received.extend(
                 batch
@@ -513,9 +520,8 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
                     .map(|r| String::from_utf8_lossy(&r.payload).into_owned()),
             );
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let written = dead_letters_written(&dlq_dir, true).await;
+    let written = dead_letters_written(&dlq_dir, 3).await;
 
     stop.cancel();
     let _ = vector.kill().await;
@@ -549,33 +555,35 @@ async fn a_record_that_fails_on_direct_is_dead_lettered_and_the_rest_delivered()
             "{forged} was not delivered: {landed}"
         );
     }
-    assert_eq!(
-        written.len(),
-        2,
-        "both failures are dead-lettered: {landed}"
-    );
-    let by_reason = |why: &str| {
+    assert_eq!(written.len(), 3, "every failure is dead-lettered: {landed}");
+    let reason_of = |field: &str, value: &str| {
         written
             .iter()
-            .find(|e| e["reason"].as_str().is_some_and(|r| r.contains(why)))
-            .unwrap_or_else(|| panic!("no dead letter for {why}: {landed}"))
+            .find(|e| e["_json"][field] == value || e[field] == value)
+            .and_then(|e| e["reason"].as_str())
+            .unwrap_or_else(|| panic!("no dead letter with {field} {value}: {landed}"))
     };
-    assert_eq!(
-        by_reason("VRL runtime error")["_json"]["id"],
-        "vrl",
+    assert!(
+        reason_of("id", "vrl").contains("VRL runtime error"),
         "{landed}"
     );
-    assert_eq!(
-        by_reason("payload is not JSON")["_raw"],
-        "{oops not json",
+    assert!(
+        reason_of("_raw", "{oops not json").contains("payload is not JSON"),
         "{landed}"
+    );
+    // Vector quotes the whole value it failed on.
+    let long = reason_of("id", "long");
+    assert!(
+        long.ends_with("...") && long.chars().count() < 1_100,
+        "{} characters: {long}",
+        long.chars().count()
     );
 }
 
-/// The dead letters the file DLQ under `dir` holds. With `expect_some` it
-/// waits up to 5 s for the first, as the DLQ flushes on a timer.
-async fn dead_letters_written(dir: &std::path::Path, expect_some: bool) -> Vec<serde_json::Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+/// The dead letters the file DLQ under `dir` holds, waiting up to 30 s for
+/// `want` of them, as the DLQ flushes on a timer.
+async fn dead_letters_written(dir: &std::path::Path, want: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let mut entries: Vec<serde_json::Value> = Vec::new();
         if let Ok(listing) = std::fs::read_dir(dir.join(DLQ_SERVICE)) {
@@ -584,7 +592,7 @@ async fn dead_letters_written(dir: &std::path::Path, expect_some: bool) -> Vec<s
                 entries.extend(body.lines().filter_map(|l| serde_json::from_str(l).ok()));
             }
         }
-        if !entries.is_empty() || !expect_some || tokio::time::Instant::now() >= deadline {
+        if entries.len() >= want || tokio::time::Instant::now() >= deadline {
             return entries;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -614,9 +622,9 @@ const DEPTH_EDGES: [(usize, usize, bool); 4] =
 #[tokio::test]
 async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     // The stand-in decodes with the same prost limit, so it measures each edge.
-    let addr = format!("127.0.0.1:{}", free_port());
-    stand_in_vector(&addr, tonic::Code::Ok).await;
+    let (addr, _) = stand_in_vector(tonic::Code::Ok).await;
     let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+        .and_then(|client| client.with_compression(Compression::NONE))
         .expect("client to the stand-in");
     for (objects, arrays, decodes) in DEPTH_EDGES {
         let event: serde_json::Value =
@@ -641,7 +649,8 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     // Inbound only: the far end of the push is the stand-in.
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
-    let pushes = stand_in_vector(&config.bridge.to_vector, tonic::Code::Ok).await;
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
     let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
@@ -661,13 +670,74 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
         );
         taken += usize::from(decodes);
         assert_eq!(
-            pushes.load(Ordering::SeqCst),
+            pushes.lock().expect("push log").len(),
             taken,
             "{objects}x{{}} {arrays}x[] reaches Vector only if it decodes"
         );
     }
     stop.cancel();
     let _ = task.await;
+}
+
+/// The bridge sizes a run by the runtime's memory guard: a batch goes to Vector
+/// in pushes that fit the pod's memory once parsed, and a record that never
+/// will is dead-lettered without being parsed.
+#[tokio::test]
+async fn a_push_is_split_to_fit_the_pods_memory_and_a_record_that_cannot_is_dead_lettered() {
+    let work = TempDir::new().expect("work dir");
+    let mut config = direct_config(&work, "/nonexistent/vector");
+    config.sink.transport = Transport::Bus;
+    config.sink.topic = "orders_load".into();
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
+
+    let dlq_dir = work.path().join("dlq");
+    let dlq = scalo::dlq::Dlq::spawn(
+        &file_dlq(&dlq_dir),
+        DLQ_SERVICE,
+        None,
+        CancellationToken::new(),
+    )
+    .expect("file DLQ");
+    // A seventh of it holds 133,000 parsed values.
+    let guard = MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    );
+    let runtime = BridgeRuntime {
+        dlq: Some(Arc::new(dlq)),
+        memory_guard: Some(Arc::new(guard)),
+        ..lent()
+    };
+    let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
+    wait_for_port(&config.source.listen).await;
+
+    let holding = |values: usize| Record {
+        payload: Bytes::from(format!(r#"{{"x":[{}0]}}"#, "0,".repeat(values))),
+        key: Some("orders_land".into()),
+        headers: Vec::new(),
+        metadata: RecordMeta {
+            timestamp_ms: None,
+            format: PayloadFormat::Json,
+        },
+    };
+    let batch = [60_000, 60_000, 60_000, 200_000, 10].map(holding);
+    let pusher = pusher_with_timeout(&config.source.listen, 20_000).await;
+    let answer = pusher.send_batch(&batch).await;
+    let written = dead_letters_written(&dlq_dir, 1).await;
+    stop.cancel();
+    let _ = task.await;
+
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(*pushes.lock().expect("push log"), [2, 1, 1]);
+    assert_eq!(written.len(), 1, "{written:?}");
+    let reason = written[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("memory limit"), "{reason}");
 }
 
 /// The inbound listener is built armed: a push is answered only once Vector
@@ -752,31 +822,66 @@ async fn a_start_with_no_batch_engine_is_refused() {
     assert!(e.to_string().contains("worker_pool"), "{e}");
 }
 
-/// The binary lends the bridge the runtime's engine, so `batch_processing`
-/// sizes its hops and the engine's series are served.
+/// A direct run whose dead letters have nowhere to go never starts.
 #[tokio::test]
-async fn the_binary_runs_the_bridge_on_the_runtime_engine() {
-    let Some(vector_binary) = common::vector_binary_path() else {
-        common::require_service_in_ci("Vector binary", "scripts/fetch-vector.sh found nothing");
-        eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
-        return;
-    };
-    let work = TempDir::new().expect("work dir");
-    std::fs::create_dir_all(work.path().join("data")).expect("data dir");
-    let config = direct_config(&work, &vector_binary.to_string_lossy());
+async fn a_start_that_cannot_write_its_dead_letters_is_refused() {
+    // What sits in the way: a file where the directory goes, or a directory
+    // where the file goes.
+    for (in_the_way, enabled, refused) in [
+        (None, true, false),
+        (Some("file"), true, true),
+        (Some("directory"), true, true),
+        (Some("file"), false, false),
+    ] {
+        let work = TempDir::new().expect("work dir");
+        let dir = work.path().join("dlq");
+        match in_the_way {
+            Some("file") => std::fs::write(&dir, "").expect("a file in the way"),
+            Some(_) => std::fs::create_dir_all(dir.join(DLQ_SERVICE).join("dlq.ndjson"))
+                .expect("a directory in the way"),
+            None => {}
+        }
+        let mut config = direct_config(&work, "/nonexistent/vector");
+        config.dlq.0 = file_dlq(&dir);
+        config.dlq.0.enabled = enabled;
+
+        let started = dead_letter_queue(&config).await.map(drop);
+        assert_eq!(
+            started.is_err(),
+            refused,
+            "{in_the_way:?} in the way, dlq {enabled}: {started:?}"
+        );
+        if let Err(e) = started {
+            assert!(e.to_string().contains("dlq"), "{e}");
+        }
+    }
+}
+
+/// Start the binary on `config`, with a bridge hop of 7 records and its dead
+/// letters under `work`'s `dlq`. Returns it with its ops address.
+async fn start_binary(work: &TempDir, config: &Config) -> (tokio::process::Child, String) {
+    let buffer = &config.sink.buffer;
+    let max_size = buffer
+        .max_size
+        .map_or_else(String::new, |size| format!("    max_size: {size}\n"));
     let file = format!(
         r#"source:
   transport: direct
   listen: {listen}
 sink:
   transport: direct
-  endpoint: http://127.0.0.1:{loader_port}
+  endpoint: {endpoint}
   topic: orders_load
-bridge:
+  buffer:
+    type: {buffer_type}
+{max_size}bridge:
   to_vector: {to_vector}
   from_vector: {from_vector}
 batch_processing:
   max_chunk_size: 7
+dlq:
+  file:
+    path: {dlq}
 transforms:
   dir: {transforms}
 vector:
@@ -791,9 +896,11 @@ reload:
   enabled: false
 "#,
         listen = config.source.listen,
-        loader_port = free_port(),
+        endpoint = config.sink.endpoint,
+        buffer_type = buffer.buffer_type,
         to_vector = config.bridge.to_vector,
         from_vector = config.bridge.from_vector,
+        dlq = work.path().join("dlq").display(),
         transforms = config.transforms.dir.as_deref().expect("transforms dir"),
         binary = config.vector.binary,
         data = config.vector.data_dir,
@@ -803,7 +910,7 @@ reload:
     let path = work.path().join("config.yaml");
     std::fs::write(&path, file).expect("write config");
     let ops = format!("127.0.0.1:{}", free_port());
-    let _app = tokio::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
+    let app = tokio::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
         .arg("--config")
         .arg(&path)
         .arg("--metrics-addr")
@@ -816,15 +923,151 @@ reload:
         .kill_on_drop(true)
         .spawn()
         .expect("start dfe-transform-vector");
-
     wait_for_port(&ops).await;
+    wait_for_port(&config.source.listen).await;
+    (app, ops)
+}
+
+/// The binary lends the bridge the runtime's engine and its DLQ, so
+/// `batch_processing` sizes the hops and a record that isn't JSON is kept.
+#[tokio::test]
+async fn the_binary_runs_the_bridge_on_the_runtime_engine_and_dlq() {
+    let work = TempDir::new().expect("work dir");
+    std::fs::create_dir_all(work.path().join("data")).expect("data dir");
+    let vector = super::scaling::write_stand_in(work.path());
+    let mut config = direct_config(&work, &vector.to_string_lossy());
+    config.sink.endpoint = format!("http://127.0.0.1:{}", free_port());
+    // That process binds nothing, so this one takes Vector's source address.
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
+    let (app, ops) = start_binary(&work, &config).await;
+
     let (_, body) = common::reqwest_lite(&format!("http://{ops}/metrics")).await;
+    let pusher = pusher_with_timeout(&config.source.listen, 20_000).await;
+    let batch: Vec<Record> = (0..20)
+        .map(|id| Record {
+            payload: Bytes::from(format!(r#"{{"id":"e{id}"}}"#)),
+            key: Some("orders_land".into()),
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Json,
+            },
+        })
+        .collect();
+    let batched = pusher.send_batch(&batch).await;
+    let hops = pushes.lock().expect("push log").clone();
+    let rejected = pusher
+        .send("orders_land", Bytes::from_static(b"{oops not json"))
+        .await;
+    let written = dead_letters_written(&work.path().join("dlq"), 1).await;
+    super::scaling::stop(app).await;
+
     assert!(
         body.lines().any(|line| !line.starts_with('#')
             && line.contains("batch_engine_max_chunk_size")
             && line.ends_with(" 7")),
         "no batch_engine_max_chunk_size 7 in:\n{body}"
     );
+    assert!(batched.is_ok(), "the batch was not taken: {batched:?}");
+    assert_eq!(hops.iter().sum::<usize>(), 20, "{hops:?}");
+    assert!(
+        hops.iter().all(|&hop| hop <= 7),
+        "a hop is over 7: {hops:?}"
+    );
+    assert!(rejected.is_ok(), "{rejected:?}");
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(written[0]["_raw"], "{oops not json");
+}
+
+/// A failed record still in Vector's disk buffer when the pod's process ends is
+/// a dead letter to the next one, not a record to deliver.
+#[tokio::test]
+async fn a_failed_record_left_in_a_disk_buffer_is_dead_lettered_after_a_restart() {
+    let Some(vector_binary) = common::vector_binary_path() else {
+        common::require_service_in_ci("Vector binary", "scripts/fetch-vector.sh found nothing");
+        eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
+        return;
+    };
+    let work = TempDir::new().expect("work dir");
+    std::fs::create_dir_all(work.path().join("data")).expect("data dir");
+    let mut config = direct_config(&work, &vector_binary.to_string_lossy());
+    let transforms = config.transforms.dir.clone().expect("transforms dir");
+    std::fs::write(
+        std::path::Path::new(&transforms).join("00_no_op.yaml"),
+        FAILING_TRANSFORM,
+    )
+    .expect("transform file");
+    config.sink.buffer = BufferConfig {
+        buffer_type: "disk".into(),
+        max_size: Some(268_435_488),
+        ..BufferConfig::default()
+    };
+    let loader_port = free_port();
+    let loader = GrpcTransport::new(&GrpcConfig::server(&format!("127.0.0.1:{loader_port}")))
+        .await
+        .expect("stand-in loader listener");
+    config.sink.endpoint = format!("http://127.0.0.1:{loader_port}");
+    config.validate().expect("the direct config must validate");
+
+    // The first process, with nothing on the return leg to empty the buffer.
+    failed::keep_key(std::path::Path::new(&config.vector.data_dir)).expect("keep the key");
+    let config_dir = std::path::PathBuf::from(&config.vector.config_dir);
+    assembler::assemble(&config, &config_dir).expect("assemble");
+    let mut vector = spawn_vector(&config.vector, &config_dir, None).expect("spawn Vector");
+    wait_for_port(&config.bridge.to_vector).await;
+    VectorCompatClient::connect_lazy_within(&format!("http://{}", config.bridge.to_vector), 30_000)
+        .expect("client to Vector")
+        .send_events(&[serde_json::json!({"id": "vrl", "n": "x"})])
+        .await
+        .expect("Vector buffers the failed record");
+    // Vector answers before it writes the buffer file, and a kill between the
+    // two loses the record.
+    let buffered = work
+        .path()
+        .join("data/buffer/v2/dfe_sink/buffer-data-0.dat");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&buffered).map_or(0, |file| file.len()) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing reached {}",
+            buffered.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    vector.kill().await.expect("kill Vector");
+
+    let (app, _) = start_binary(&work, &config).await;
+    let good = pusher_with_timeout(&config.source.listen, 30_000)
+        .await
+        .send(
+            "orders_land",
+            Bytes::from_static(br#"{"id":"good","n":"1"}"#),
+        )
+        .await;
+    let written = dead_letters_written(&work.path().join("dlq"), 1).await;
+    // The buffer is first in, first out, so the failed record went ahead of it.
+    let mut received = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !received.iter().any(|r: &String| r.contains("good"))
+        && tokio::time::Instant::now() < deadline
+    {
+        if let Ok(batch) = loader.recv(10).await {
+            received.extend(
+                batch
+                    .records
+                    .iter()
+                    .map(|r| String::from_utf8_lossy(&r.payload).into_owned()),
+            );
+        }
+    }
+    super::scaling::stop(app).await;
+
+    let landed = format!("delivered {received:?}, dlq {written:?}");
+    assert!(good.is_ok(), "{good:?}, {landed}");
+    assert_eq!(written.len(), 1, "{landed}");
+    assert_eq!(written[0]["_json"]["id"], "vrl", "{landed}");
+    assert_eq!(received.len(), 1, "{landed}");
 }
 
 /// Armed from the moment it binds, not from when the pipeline first runs: a

@@ -84,20 +84,35 @@ pub fn classify_change(old: &Config, new: &Config) -> ChangeKind {
 /// or SIGHUP. With `reload.enabled` false no file is watched, and SIGHUP is
 /// still taken so that it doesn't end the process.
 ///
+/// The files as they are now count as applied, so call it before they are
+/// assembled: an edit made during startup is then a change. So is one made to
+/// the main config since `config` was loaded from it.
+///
 /// # Panics
 ///
 /// Outside a tokio runtime, or when no SIGHUP handler can be registered.
 #[must_use]
-pub fn config_watch(config: &Config, config_path: Option<&str>) -> ConfigWatch {
+pub async fn config_watch(config: &Config, config_path: Option<&str>) -> ConfigWatch {
     if !config.reload.enabled {
         return ConfigWatch::new(None, Duration::ZERO).with_sighup(true);
     }
     // Without `--config`, `Config::load` reads the working directory's `settings.yaml`.
     let main = PathBuf::from(config_path.unwrap_or("settings.yaml"));
     let poll = Duration::from_secs(config.reload.poll_interval_secs);
-    ConfigWatch::new(Some(main), poll)
-        .with_sources(transform_sources(&config.transforms))
-        .with_sighup(true)
+    let unprimed = || {
+        ConfigWatch::new(Some(main.clone()), poll)
+            .with_sources(transform_sources(&config.transforms))
+            .with_sighup(true)
+    };
+    let mut watch = unprimed();
+    watch.prime().await;
+    let path = config_path.map(str::to_owned);
+    let now = off_runtime("reading the config", move || Config::load(path.as_deref())).await;
+    if now.is_ok_and(|now| now == *config) {
+        watch
+    } else {
+        unprimed()
+    }
 }
 
 /// The transform files `transforms` names.
@@ -437,7 +452,7 @@ impl Reloader {
 ///
 /// On a file change or a SIGHUP:
 ///
-/// 1. Re-load config (if big-dial config changed)
+/// 1. Load the config from its file again
 /// 2. Classify the change (safe vs unsafe)
 /// 3. If safe: assemble and validate beside the config dir, swap it in, SIGHUP
 ///    Vector, and read Vector's reload counters for whether it applied the
@@ -468,7 +483,6 @@ pub async fn run_reload_loop(
         metrics,
         vector_pid,
     };
-    watch.prime().await;
 
     info!(
         enabled = current_config.reload.enabled,
@@ -499,8 +513,9 @@ pub async fn run_reload_loop(
             let moved = applied.transforms != current_config.transforms;
             current_config = applied;
             if moved {
+                // Not primed, so the move fires once more and an edit made
+                // while Vector was confirming this reload is picked up.
                 watch.set_sources(transform_sources(&current_config.transforms));
-                watch.prime().await;
             }
         }
         // An unapplied change stays pending, and the watch hands it out again.
@@ -592,14 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_scaling_change_requires_restart() {
-        let old = base_config();
-        let mut new = old.clone();
-        new.scaling.pressure_threshold = 0.5;
-        assert_eq!(classify_change(&old, &new), ChangeKind::Unsafe);
-    }
-
-    #[test]
     fn classify_reload_change_requires_restart() {
         let old = base_config();
         let mut new = old.clone();
@@ -629,8 +636,7 @@ mod tests {
     /// Whether the watcher `config` builds reports a change within `wait` of
     /// `edit`.
     async fn sees(config: &Config, main: &Path, edit: impl FnOnce(), wait: Duration) -> bool {
-        let mut watch = config_watch(config, main.to_str());
-        watch.prime().await;
+        let mut watch = config_watch(config, main.to_str()).await;
         edit();
         let trigger = tokio::time::timeout(wait, watch.next_trigger()).await;
         trigger.is_ok_and(|trigger| trigger == ConfigTrigger::FileChanged)
@@ -662,14 +668,37 @@ mod tests {
         std::os::unix::fs::symlink("..v1", dir.join("..data")).unwrap();
         std::os::unix::fs::symlink("..data/01.yaml", dir.join("01.yaml")).unwrap();
 
-        let mut config = base_config();
-        config.reload.poll_interval_secs = 1;
-        config.transforms.dir = Some(dir.to_string_lossy().into_owned());
-        config.transforms.files = Some(vec![listed.to_string_lossy().into_owned()]);
+        // The watch takes a main file that no longer reads as the config it is
+        // given for an edit, so each case starts from the file as loaded.
+        let loaded = |path: &Path| {
+            let mut config = Config::load(path.to_str()).unwrap();
+            config.reload.poll_interval_secs = 1;
+            config
+        };
+        std::fs::write(&main, "reload:\n  poll_interval_secs: 1\n").unwrap();
         let wait = Duration::from_secs(10);
+        let brief = Duration::from_millis(1500);
 
-        let edit = || std::fs::write(&main, "a: 22\n").unwrap();
+        let config = loaded(&main);
+        assert!(!sees(&config, &main, || (), brief).await, "no edit");
+        let edit = || {
+            let edited = "reload:\n  poll_interval_secs: 1\npipeline:\n  name: edited\n";
+            std::fs::write(&main, edited).unwrap();
+        };
         assert!(sees(&config, &main, edit, wait).await, "main config edit");
+        assert!(
+            sees(&config, &main, || (), wait).await,
+            "an edit made after the config was loaded and before the watch"
+        );
+
+        let yaml = format!(
+            "reload:\n  poll_interval_secs: 1\ntransforms:\n  dir: {}\n  files: [{}]\n",
+            dir.display(),
+            listed.display()
+        );
+        std::fs::write(&main, yaml).unwrap();
+        let config = loaded(&main);
+        assert!(!sees(&config, &main, || (), brief).await, "no edit");
         let edit = || std::fs::write(&listed, "a: 22\n").unwrap();
         assert!(sees(&config, &main, edit, wait).await, "listed file edit");
         let edit = || std::fs::write(dir.join("02.yml"), "b: 1\n").unwrap();
@@ -686,14 +715,13 @@ mod tests {
         let before = entry();
         let swap = || repoint("..v2");
         assert!(sees(&config, &main, swap, wait).await, "ConfigMap swap");
-        config.transforms = TransformConfig::default();
+        let mut config = loaded(&linked);
         let swap = || repoint("..v1");
         assert!(sees(&config, &linked, swap, wait).await, "main file swap");
         assert_eq!(entry(), before, "a swap leaves the file's own entry alone");
 
         config.reload.enabled = false;
         let edit = || std::fs::write(&main, "a: 333\n").unwrap();
-        let brief = Duration::from_millis(1500);
         assert!(!sees(&config, &main, edit, brief).await, "reload disabled");
     }
 

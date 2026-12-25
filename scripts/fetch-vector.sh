@@ -22,9 +22,7 @@
 # make that safe:
 #
 #   - The cache directory is keyed by version, so no run ever writes over a
-#     binary another run is about to exec. Extracting straight into a shared
-#     bin/ produced `ETXTBSY` ("Text file busy") when one test exec'd the binary
-#     while another was still writing it.
+#     binary another run is about to exec, which would fail with `ETXTBSY`.
 #   - Download and extraction happen in a private temp directory, promoted with
 #     one rename, so a reader sees either no directory or a complete one. A
 #     mkdir lock stops N runs downloading the same tarball; losing that race
@@ -38,8 +36,7 @@ CACHE_DIR="${REPO_ROOT}/.tmp/vector"
 # Target triple, as upstream spells it in the release asset names.
 #
 # The arch spelling is NOT portable across their OS builds: 64-bit ARM is
-# `aarch64-unknown-linux-gnu` but `arm64-apple-darwin`. Deriving one arch name
-# and appending an OS -- which this did -- 404s on macOS, so the whole triple is
+# `aarch64-unknown-linux-gnu` but `arm64-apple-darwin`, so the whole triple is
 # chosen here.
 ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -99,6 +96,13 @@ if [[ -x "${VECTOR_BIN}" ]]; then
     exit 0
 fi
 
+# Before the lock, so a version with no checksum fails every run at once.
+EXPECTED="${VECTOR_SHA256:-$(pinned_sha256 || true)}"
+if [[ -z "${EXPECTED}" ]]; then
+    echo "ERROR: no checksum pinned for Vector ${VECTOR_VERSION} on ${TRIPLE}; set VECTOR_SHA256" >&2
+    exit 1
+fi
+
 mkdir -p "${CACHE_DIR}"
 
 # mkdir is atomic on POSIX: exactly one concurrent run creates the lock and
@@ -106,9 +110,16 @@ mkdir -p "${CACHE_DIR}"
 if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
     echo "Another run is fetching Vector ${VECTOR_VERSION}; waiting..." >&2
     for _ in $(seq 1 300); do
+        # Read before the binary, which the other run publishes first.
+        held=false
+        [[ -d "${LOCK_DIR}" ]] && held=true
         if [[ -x "${VECTOR_BIN}" ]]; then
             echo "${VECTOR_BIN}"
             exit 0
+        fi
+        if [[ "${held}" == false ]]; then
+            echo "ERROR: the run fetching Vector ${VECTOR_VERSION} failed" >&2
+            exit 1
         fi
         sleep 1
     done
@@ -132,16 +143,8 @@ TARBALL="vector-${VECTOR_VERSION}-${TRIPLE}.tar.gz"
 # The GitHub release, because packages.timber.io publishes later: 0.61.0 was missing there 11 days after release.
 URL="https://github.com/vectordotdev/vector/releases/download/v${VECTOR_VERSION}/${TARBALL}"
 
-# Extract the whole archive rather than naming one member. Asking tar for
-# `./vector-<triple>/bin/vector` matched nothing in the macOS tarball, whose
-# members carry no `./` prefix -- so nothing was extracted and the failure
-# surfaced later as a chmod on a missing file. The Linux tarball does carry the
-# prefix, which is why this only broke off-CI.
-EXPECTED="${VECTOR_SHA256:-$(pinned_sha256 || true)}"
-if [[ -z "${EXPECTED}" ]]; then
-    echo "ERROR: no checksum pinned for Vector ${VECTOR_VERSION} on ${TRIPLE}; set VECTOR_SHA256" >&2
-    exit 1
-fi
+# Extract the whole archive rather than naming one member: members carry a `./`
+# prefix in the Linux tarball and none in the macOS one.
 curl -fsSL -o "${WORK_DIR}/${TARBALL}" "${URL}"
 # macOS has shasum and no sha256sum.
 if command -v sha256sum >/dev/null 2>&1; then

@@ -30,7 +30,9 @@ Vector applies `librdkafka_options` over the settings it writes itself from the 
 | `batch.num.messages` | `sink.batch.max_events` |
 | `batch.size` | `sink.batch.max_bytes`, where set |
 
-`linger.ms` is librdkafka's other name for `queue.buffering.max.ms`, and a client built from both takes whichever its hash map applied last. Vector always writes `sink.batch.timeout_secs` as `queue.buffering.max.ms`, so the supervisor moves a batching delay that a layer names into `batch.timeout_secs` and leaves both spellings out of `librdkafka_options`. A layer that names either spelling replaces the other spelling from every layer below it, and within one layer the spelling that sorts last wins. A layer therefore outranks `sink.batch.timeout_secs`. The production profile names `linger.ms`, so on the bus transport `timeout_secs` has no effect until a central profile drops that key, and the supervisor logs a warning when `timeout_secs` is not 1 and a layer overrides it.
+`linger.ms` is librdkafka's other name for `queue.buffering.max.ms`, and a client built from both takes whichever its hash map applied last. Vector always writes `sink.batch.timeout_secs` as `queue.buffering.max.ms`, so the supervisor moves a batching delay that a layer names into `batch.timeout_secs` and leaves both spellings out of `librdkafka_options`. A layer that names either spelling replaces the other spelling from every layer below it, and in a layer that names both `linger.ms` wins. Any other key with two names reaches librdkafka under both where one layer sets both.
+
+A layer therefore outranks `sink.batch.timeout_secs`. The production profile names `linger.ms`, so on the bus transport `timeout_secs` has no effect until a central profile drops that key, and the supervisor logs a warning when `timeout_secs` is not 1 and a layer overrides it.
 
 ## Derived keys
 
@@ -40,14 +42,18 @@ A few keys are derived from the big dials and written after the merge, so `librd
 |---|---|---|
 | `compression.type`, `compression.codec` | `sink.compression` | always, on the sink, as Vector's `compression` field |
 | `security.protocol` | `{source,sink}.sasl.enabled` + `.tls.enabled` | either is on |
-| `sasl.mechanism` | `{source,sink}.sasl.mechanism` | SASL is on |
+| `sasl.mechanism`, `sasl.mechanisms` | `{source,sink}.sasl.mechanism` | SASL is on |
 | `enable.ssl.certificate.verification` | `{source,sink}.tls.skip_verify` | TLS is on and verification is skipped |
 | `ssl.cipher.suites` | `{source,sink}.tls.profile` | TLS is on |
 | `ssl.curves.list`, `ssl.sigalgs.list` | `{source,sink}.tls.profile` | TLS is on and the profile is `cnsa2` or `cnsa2-strict` |
 
 librdkafka has no key for the TLS version floor, so the supervisor writes the profile's floor to `<config_dir>.openssl.cnf` and starts Vector with `OPENSSL_CONF` naming it. One file covers the whole Vector process, so `config-check` rejects a source and sink with TLS on whose profiles need different floors. One side on TLS, or both on the same profile, is fine.
 
-`config-check` rejects a config that sets one of these in `librdkafka_options`, and names the big dial that owns the key. With SASL off nothing derives `sasl.mechanism`, so setting it by hand there is allowed. Any other key can be set per instance, bar two checks. `config-check` rejects `enable.auto.offset.store: true` in any layer of the source consumer's options, the central profile included, because librdkafka would then store offsets at fetch, before the sink acknowledges. The client config built from each endpoint's brokers, SASL, TLS and `librdkafka_options` must pass scalo's Kafka security floor.
+`config-check` rejects one of these in `librdkafka_options` while its big dial writes it (see "Written when"), and names the dial. The central profile can set one, and the big dial overwrites it. Any other key can be set in either, bar three checks on the merged layers:
+
+- A key that carries a credential, such as `sasl.password`, is rejected, because these options reach Vector's config as text.
+- `enable.auto.offset.store: true` is rejected on the source, because librdkafka would then store offsets at fetch, before the sink acknowledges.
+- The client config built from each endpoint's brokers, SASL, TLS and merged options must pass scalo's Kafka security floor. With SASL off it rejects a `sasl.mechanism` set by hand.
 
 In production (`APP_ENV=production`) that floor refuses an endpoint without TLS unless its `source.allow_insecure_transport` or `sink.allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VECTOR_SOURCE__ALLOW_INSECURE_TRANSPORT` or `DFE_TRANSFORM_VECTOR_SINK__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. SASL PLAIN needs TLS in every environment.
 
@@ -71,8 +77,6 @@ Add a central `producer.production` naming only `linger.ms: "50"` and `socket.na
 
 This app reads `CONSUMER_PRODUCTION` for the source and `PRODUCER_PRODUCTION` for the sink, and no other profile. The librdkafka defaults below are those of the librdkafka release Vector bundles.
 
-The consumer profile:
-
 | Consumer setting | Value | librdkafka default |
 |---|---|---|
 | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` |
@@ -88,8 +92,6 @@ The consumer profile:
 - `queued.min.messages`: pre-fetch queue depth, large enough for batching and small enough to bound memory and rebalance lag.
 - `enable.auto.commit`: suits a service that commits by hand after processing. This app overrides it back to `true` -- see [Service overrides](#service-overrides).
 - `statistics.interval.ms`: librdkafka internal metrics at 1-second granularity.
-
-The producer profile:
 
 | Producer setting | Value | librdkafka default |
 |---|---|---|
@@ -156,7 +158,7 @@ Only the `production` profile of each side is read. A profile in the file replac
 The code and the references behind this page:
 
 - Profile constants: [scalo-rs src/kafka_config.rs](https://github.com/hyperi-io/scalo-rs/blob/main/src/kafka_config.rs)
-- Central file loader: `src/config/kafka_defaults.rs` (`consumer_profile()`, `producer_profile()`, the `OnceLock` cache, `merge_layers()`)
+- Central file loader: `src/config/kafka_defaults.rs` (`consumer_profile()`, `producer_profile()`, the `OnceLock` cache)
 - Layer merge and derived keys: `src/config/generate.rs` (`build_source_librdkafka`, `build_sink_librdkafka`, `SERVICE_CONSUMER_OVERRIDES`, `SERVICE_PRODUCER_OVERRIDES`)
 - Config fields: `src/config/loader.rs` (`SourceConfig.librdkafka_options`, `SinkConfig.librdkafka_options`)
 - [librdkafka CONFIGURATION.md](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) -- every property, with its default

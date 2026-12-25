@@ -26,9 +26,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig};
+use scalo::dlq::DlqConfig;
 use scalo::tls::{CryptoProfile, KeyShare, ProfileSettings};
-use scalo::transport::kafka::{MESSAGE_MAX_BYTES, librdkafka_tls_settings};
+use scalo::transport::kafka::{
+    MESSAGE_MAX_BYTES, librdkafka_tls_settings, merge_librdkafka_layers,
+};
 use serde_json::{Map, Number, Value};
 use tracing::warn;
 
@@ -66,7 +68,7 @@ const WITHIN_CAP_OUTPUT: &str = "within_cap";
 const UNMATCHED_OUTPUT: &str = "_unmatched";
 
 /// `service` in a dead-letter entry, as scalo's DLQ names its producer.
-pub(super) const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
+pub(crate) const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
 
 /// The common-header fields scalo's DLQ copies from the original event beside
 /// its payload.
@@ -379,12 +381,10 @@ fn size_cap_filter_component(sink: &SinkConfig, inputs: &[String]) -> Mapping {
 
 /// The most bytes of a dead letter's payload and copied header: `dlq`'s
 /// `max_payload_bytes`, held to what the sink's Kafka ceiling takes once the
-/// payload is base64.
+/// payload is base64. A `null` there is no limit, which leaves the ceiling.
 #[must_use]
 pub fn dead_letter_payload_cap(sink: &SinkConfig, dlq: &DlqConfig) -> u64 {
-    let configured = dlq
-        .max_payload_bytes
-        .map_or(DEFAULT_MAX_PAYLOAD_BYTES as u64, |n| n as u64);
+    let configured = dlq.max_payload_bytes.map_or(u64::MAX, |n| n as u64);
     let kafka_fit = max_record_bytes(sink).saturating_sub(DLQ_ENVELOPE_BYTES) / 2;
     configured.min(kafka_fit)
 }
@@ -646,8 +646,7 @@ fn input_list(inputs: &[String]) -> Value {
 ///
 /// `address` is `metrics.vector_metrics_address`. The wrapper scrapes the same
 /// address and merges the samples into the scalo registry, so it stays on
-/// loopback rather than being published. Hard-coding it here instead left that
-/// config key accepted, validated and inert.
+/// loopback rather than being published.
 #[must_use]
 pub fn generate_observability_yaml(address: &str) -> Value {
     let mut metrics_source = Mapping::new();
@@ -693,6 +692,7 @@ pub fn derived_source_options(source: &SourceConfig) -> Vec<(&'static str, &'sta
     }
     if sasl_mechanism(&source.sasl).is_some() {
         derived.push(("sasl.mechanism", "source.sasl.mechanism"));
+        derived.push(("sasl.mechanisms", "source.sasl.mechanism"));
     }
     if verification_off(&source.tls) {
         derived.push((
@@ -725,6 +725,7 @@ pub fn derived_sink_options(sink: &SinkConfig) -> Vec<(&'static str, &'static st
     }
     if sasl_mechanism(&sink.sasl).is_some() {
         derived.push(("sasl.mechanism", "sink.sasl.mechanism"));
+        derived.push(("sasl.mechanisms", "sink.sasl.mechanism"));
     }
     if verification_off(&sink.tls) {
         derived.push((
@@ -766,14 +767,12 @@ const SERVICE_PRODUCER_OVERRIDES: &[(&str, &str)] = &[
 /// and `source.tls`, which [`crate::config::Config::validate`] keeps out of
 /// `librdkafka_options`.
 #[must_use]
-pub fn source_librdkafka_layers(source: &SourceConfig) -> HashMap<String, String> {
-    let base = kafka_defaults::consumer_profile("production");
-    let user_overrides: HashMap<String, String> = source
-        .librdkafka_options
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    kafka_defaults::merge_layers(&base, SERVICE_CONSUMER_OVERRIDES, &user_overrides)
+pub fn source_librdkafka_layers(source: &SourceConfig) -> BTreeMap<String, String> {
+    merge_librdkafka_layers(&[
+        kafka_defaults::consumer_profile("production"),
+        kafka_defaults::profile_to_map(SERVICE_CONSUMER_OVERRIDES),
+        source.librdkafka_options.clone(),
+    ])
 }
 
 fn build_source_librdkafka(source: &SourceConfig) -> Mapping {
@@ -791,15 +790,13 @@ fn build_source_librdkafka(source: &SourceConfig) -> Mapping {
 /// `message.max.bytes` takes scalo's pipeline-wide ceiling where no layer sets
 /// it: librdkafka's own default of 1,000,000 bytes refuses a record every other
 /// stage carries.
-fn sink_librdkafka_layers(sink: &SinkConfig) -> HashMap<String, String> {
-    let base = kafka_defaults::producer_profile("production");
-    let user_overrides: HashMap<String, String> = sink
-        .librdkafka_options
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut merged =
-        kafka_defaults::merge_layers(&base, SERVICE_PRODUCER_OVERRIDES, &user_overrides);
+#[must_use]
+pub fn sink_librdkafka_layers(sink: &SinkConfig) -> BTreeMap<String, String> {
+    let mut merged = merge_librdkafka_layers(&[
+        kafka_defaults::producer_profile("production"),
+        kafka_defaults::profile_to_map(SERVICE_PRODUCER_OVERRIDES),
+        sink.librdkafka_options.clone(),
+    ]);
     merged
         .entry(MESSAGE_MAX_BYTES_KEY.to_string())
         .or_insert_with(|| pipeline_message_max_bytes().to_string());
@@ -854,6 +851,8 @@ fn insert_security_options(m: &mut Mapping, sasl: &SaslConfig, tls: &TlsConfig) 
         m.insert(key("security.protocol"), val(protocol));
     }
     if let Some(mechanism) = sasl_mechanism(sasl) {
+        // librdkafka's other name for it, which the shared profile can set.
+        m.remove("sasl.mechanisms");
         m.insert(key("sasl.mechanism"), val(&mechanism));
     }
     if verification_off(tls) {
@@ -940,10 +939,9 @@ pub fn kafka_openssl_floor(
 ///
 /// Vector runs the generated source and sink on its own librdkafka client, so
 /// scalo never builds these clients and never applies its security floor to
-/// them. This is the config that floor judges instead. The side's raw
-/// `librdkafka_options` go into `librdkafka_overrides`, where every scalo
-/// release that judges raw maps finds them, as does the certificate check the
-/// generator turns off.
+/// them. This is the config that floor judges instead. The side's raw options go
+/// into `librdkafka_overrides`, where every scalo release that judges raw maps
+/// finds them, as does the certificate check the generator turns off.
 #[must_use]
 pub fn kafka_client_config(
     brokers: &[String],
@@ -1067,6 +1065,8 @@ fn key(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES;
+
     use super::*;
     use crate::config::{
         BatchConfig, BufferConfig, SaslConfig, SinkConfig, SourceConfig, TlsConfig,
@@ -1165,7 +1165,7 @@ mod tests {
         // SERVICE_CONSUMER_OVERRIDES.
         assert!(text.contains("enable.auto.commit: \"true\""));
         assert!(text.contains("statistics.interval.ms: \"1000\""));
-        // Removed settings -- back to librdkafka defaults
+        // Left to librdkafka's defaults
         assert!(!text.contains("queued.max.messages.kbytes"));
         assert!(!text.contains("socket.receive.buffer.bytes"));
         assert!(!text.contains("fetch.max.bytes"));
@@ -1465,7 +1465,8 @@ mod tests {
         for (ceiling, configured, cap) in [
             (None, Some(DEFAULT_MAX_PAYLOAD_BYTES), 524_288_u64),
             (None, Some(1024), 1024),
-            (None, None, 524_288),
+            (None, None, 8_384_448),
+            (Some("200000"), None, 95_840),
             (Some("200000"), Some(DEFAULT_MAX_PAYLOAD_BYTES), 95_840),
             (Some("8192"), Some(DEFAULT_MAX_PAYLOAD_BYTES), 0),
         ] {
@@ -1770,20 +1771,19 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
-        for (old, new) in [
-            ("ca_cert_file: /etc/tls/ca.pem", "tls.ca_paths"),
-            ("cert_file: /etc/tls/client.pem", "tls.client_cert_path"),
-            ("key_file: /etc/tls/client.key", "tls.client_key_path"),
-        ] {
+    fn a_tls_key_outside_the_section_fails_the_load_by_name() {
+        for key in ["ca_cert_file", "cert_file", "key_file"] {
             let err = scalo::yaml::from_str::<TlsConfig>(
-                &format!("enabled: true\n{old}\n"),
+                &format!("enabled: true\n{key}: /etc/tls/file.pem\n"),
                 "tls.yaml",
                 scalo::yaml::Profile::Trusted,
             )
             .unwrap_err()
             .to_string();
-            assert!(err.contains(new), "{old}: {err}");
+            assert!(
+                err.contains(key) && err.contains("client_cert_path"),
+                "{key}: {err}"
+            );
         }
     }
 
@@ -1845,7 +1845,7 @@ mod tests {
         assert!(text.contains("statistics.interval.ms: \"1000\""));
         // Service-specific override: producer queue cap
         assert!(text.contains("queue.buffering.max.kbytes: \"262144\""));
-        // Removed settings -- back to librdkafka defaults
+        // Left to librdkafka's defaults
         assert!(!text.contains("batch.size"));
         assert!(!text.contains("batch.num.messages"));
         // The pipeline's record ceiling, not librdkafka's 1,000,000 default.
@@ -1948,18 +1948,23 @@ mod tests {
     /// one the client applied last.
     #[test]
     fn a_kafka_sink_states_its_batching_delay_once() {
-        let with_option = |k: &str, v: &str| SinkConfig {
-            librdkafka_options: [(k.to_string(), v.to_string())].into(),
+        let with_options = |options: &[(&str, &str)]| SinkConfig {
+            librdkafka_options: kafka_defaults::profile_to_map(options),
             ..Default::default()
         };
 
         for (case, sink, seconds) in [
             ("profile only", SinkConfig::default(), 0.02),
-            ("user linger.ms", with_option("linger.ms", "20"), 0.02),
+            ("user linger.ms", with_options(&[("linger.ms", "20")]), 0.02),
             (
                 "user queue.buffering.max.ms",
-                with_option("queue.buffering.max.ms", "5"),
+                with_options(&[("queue.buffering.max.ms", "5")]),
                 0.005,
+            ),
+            (
+                "user sets both, and linger.ms wins",
+                with_options(&[("linger.ms", "100"), ("queue.buffering.max.ms", "5")]),
+                0.1,
             ),
         ] {
             let component = kafka_sink_component(&sink, &["src".into()], true);
@@ -1967,6 +1972,23 @@ mod tests {
             assert!(!options.contains_key("linger.ms"), "{case}");
             assert!(!options.contains_key("queue.buffering.max.ms"), "{case}");
             assert_eq!(component["batch"]["timeout_secs"], seconds, "{case}");
+        }
+    }
+
+    /// A layer's spelling of a key replaces the other one from the layers below
+    /// it. A layer that names both keeps both.
+    #[test]
+    fn a_layer_replaces_the_other_spelling_from_below_and_keeps_its_own_two() {
+        let (acks, alias) = ("acks", "request.required.acks");
+        for (options, kept) in [
+            (&[(alias, "1")][..], &[alias][..]),
+            (&[(acks, "all"), (alias, "1")], &[acks, alias]),
+        ] {
+            let layers = merge_librdkafka_layers(&[
+                kafka_defaults::profile_to_map(&[(acks, "0")]),
+                kafka_defaults::profile_to_map(options),
+            ]);
+            assert_eq!(layers.keys().collect::<Vec<_>>(), kept);
         }
     }
 

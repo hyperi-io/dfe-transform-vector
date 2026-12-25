@@ -14,6 +14,9 @@
 use std::fs;
 
 use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::generate::{
+    SINK_LABEL, SOURCE_LABEL, generate_sink_yaml, generate_source_yaml,
+};
 use dfe_transform_vector::config::loader::*;
 use scalo::SensitiveString;
 use tempfile::TempDir;
@@ -75,7 +78,6 @@ fn full_config(transforms_dir: Option<String>) -> Config {
         vector: VectorConfig::default(),
         metrics: MetricsConfig::default(),
         logging: LoggingConfig::default(),
-        scaling: ScalingConfig::default(),
         reload: ReloadConfig::default(),
         dlq: DeadLetterConfig::default(),
     }
@@ -391,13 +393,7 @@ fn config_validation_catches_offset_store_handed_back_to_librdkafka() {
 /// consumer options as much as `source.librdkafka_options` is.
 #[test]
 fn config_validation_catches_offset_store_in_the_shared_profile() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(
-        dir.path().join("shared/librdkafka.yaml"),
-        "consumer:\n  production:\n    enable.auto.offset.store: true\n",
-    )
-    .unwrap();
+    let dir = shared_profiles("consumer:\n  production:\n    enable.auto.offset.store: true\n");
 
     let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
         full_config(None).validate()
@@ -407,32 +403,196 @@ fn config_validation_catches_offset_store_in_the_shared_profile() {
         err.to_string().contains("enable.auto.offset.store"),
         "refused for the wrong reason: {err}"
     );
+
+    let direct_source = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        let mut config = full_config(None);
+        config.source.transport = Transport::Direct;
+        config.validate()
+    });
+    direct_source.expect("no consumer stores an offset on a direct source");
 }
 
-/// A central librdkafka file that is there and won't parse stops startup, and an
-/// absent one or an empty `DFE_CONFIG_DIR` leaves the built-in profiles.
+/// A central librdkafka file that is there and won't parse stops startup.
 #[test]
-fn config_validation_refuses_an_unreadable_shared_profile() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(dir.path().join("shared/librdkafka.yaml"), "consumer: [").unwrap();
+fn config_validation_refuses_a_shared_profile_that_wont_parse() {
+    refuses_shared_profiles("consumer: [");
+}
+
+/// So does a section or a profile that isn't a mapping, which held settings
+/// nobody would see dropped.
+#[test]
+fn config_validation_refuses_a_shared_section_that_isnt_a_mapping() {
+    refuses_shared_profiles("consumer: 5\n");
+}
+
+#[test]
+fn config_validation_refuses_a_shared_profile_that_isnt_a_mapping() {
+    refuses_shared_profiles("producer:\n  production: 5\n");
+}
+
+/// With both ends direct nothing reads it, so it stops nothing.
+#[test]
+fn a_shared_profile_that_wont_parse_is_no_matter_with_no_kafka_end() {
+    let dir = shared_profiles("consumer: [");
+
+    with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        let mut config = full_config(None);
+        config.source.transport = Transport::Direct;
+        config.sink.transport = Transport::Direct;
+        config.sink.endpoint = "http://loader:6000".into();
+        config.validate()
+    })
+    .expect("no Kafka client to configure");
+}
+
+/// The central file is read once a process, so each caller is its own test.
+fn refuses_shared_profiles(file: &str) {
+    let dir = shared_profiles(file);
 
     let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
         full_config(None).validate()
     });
-    let err = validated.expect_err("a shared profile that won't parse");
+    let err = validated.expect_err("a shared file that can't be used");
     assert!(
         err.to_string().contains("librdkafka.yaml"),
         "refused for the wrong reason: {err}"
     );
 }
 
+/// A config directory holding `file` as its shared librdkafka profiles.
+fn shared_profiles(file: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("shared")).unwrap();
+    fs::write(dir.path().join("shared/librdkafka.yaml"), file).unwrap();
+    dir
+}
+
+/// Validate `config` over the shared profiles in `dir`, in the environment
+/// `app_env` names. The shared file is read once a process, so a test has one.
+fn validate_over(dir: &TempDir, config: &Config, app_env: &str) -> Result<(), String> {
+    let vars = [
+        ("DFE_CONFIG_DIR", dir.path().to_str()),
+        ("APP_ENV", Some(app_env)),
+        ("ENVIRONMENT", None),
+        ("ENV", None),
+    ];
+    with_vars(&vars, || config.validate()).map_err(|e| e.to_string())
+}
+
+/// `config` with a source that reads no Kafka, so its sink alone is judged.
+fn sink_alone(mut config: Config) -> Config {
+    config.source.transport = Transport::Direct;
+    config.source.listen = "127.0.0.1:6000".into();
+    config
+}
+
+/// The shared profile reaches Vector as text, as `librdkafka_options` does.
+#[test]
+fn config_validation_refuses_a_credential_in_the_shared_profile() {
+    let dir = shared_profiles(
+        "consumer:\n  production:\n    sasl.password: placeholder\n\
+         producer:\n  production:\n    ssl.key.pem: placeholder\n",
+    );
+    for (config, key) in [
+        (full_config(None), "sasl.password"),
+        (sink_alone(full_config(None)), "ssl.key.pem"),
+    ] {
+        let err = validate_over(&dir, &config, "development").expect_err(key);
+        assert!(err.contains(key) && err.contains("shared"), "{err}");
+        assert!(!err.contains("placeholder"), "{err}");
+    }
+}
+
+/// The shared profile is held to the same security floor as
+/// `librdkafka_options`.
+#[test]
+fn config_validation_holds_the_shared_profile_to_the_kafka_floor() {
+    let dir = shared_profiles(
+        "consumer:\n  production:\n    enable.ssl.certificate.verification: false\n\
+         producer:\n  production:\n    ssl.endpoint.identification.algorithm: none\n",
+    );
+    for (config, key) in [
+        (full_config(None), "enable.ssl.certificate.verification"),
+        (
+            sink_alone(full_config(None)),
+            "ssl.endpoint.identification.algorithm",
+        ),
+    ] {
+        validate_over(&dir, &config, "development").expect("allowed in development");
+        let err = validate_over(&dir, &config, "production").expect_err(key);
+        assert!(err.contains(key), "{err}");
+    }
+}
+
+/// The big dials own these keys, so what the shared profile sets them to is
+/// overwritten, and refuses nothing.
+#[test]
+fn a_shared_profile_loses_to_the_dials_that_own_its_keys() {
+    let owned = "    security.protocol: plaintext\n    sasl.mechanisms: PLAIN\n    \
+                 ssl.cipher.suites: NONE\n";
+    let dir = shared_profiles(&format!(
+        "consumer:\n  production:\n{owned}producer:\n  production:\n{owned}    \
+         compression.type: lz4\n"
+    ));
+    let config = full_config(None);
+    validate_over(&dir, &config, "production").expect("every key is overwritten");
+
+    let source = generate_source_yaml(&config.source, &config.bridge);
+    let sink = generate_sink_yaml(
+        &config.sink,
+        &config.bridge,
+        &["last".into()],
+        true,
+        &config.dlq.0,
+    );
+    for component in [&source["sources"][SOURCE_LABEL], &sink["sinks"][SINK_LABEL]] {
+        let options = &component["librdkafka_options"];
+        assert_eq!(options["security.protocol"], "SASL_SSL", "{options}");
+        assert_eq!(options["sasl.mechanism"], "SCRAM-SHA-512", "{options}");
+        assert_ne!(options["ssl.cipher.suites"], "NONE", "{options}");
+        for gone in ["sasl.mechanisms", "compression.type"] {
+            assert!(options.get(gone).is_none(), "{gone}: {options}");
+        }
+    }
+}
+
 #[test]
 fn config_validation_passes_with_no_shared_profile() {
     let dir = TempDir::new().unwrap();
-    for set in [dir.path().to_str(), Some("")] {
-        with_vars(&[("DFE_CONFIG_DIR", set)], || full_config(None).validate())
-            .unwrap_or_else(|e| panic!("DFE_CONFIG_DIR={set:?}: {e}"));
+    with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        full_config(None).validate()
+    })
+    .expect("a config directory with no shared file");
+}
+
+/// A bus source that reads the topic the bus sink dead-letters to feeds each
+/// dead letter back to itself.
+#[test]
+fn config_validation_refuses_a_dlq_topic_the_source_reads() {
+    for (topics, direct_in, dlq, refused) in [
+        (vec!["raw_input"], false, true, false),
+        (vec!["raw_input", "dead"], false, true, true),
+        (vec!["dead"], false, false, false),
+        (vec!["dead"], true, true, false),
+        (vec!["^de.*"], false, true, true),
+        (vec!["^raw_.*"], false, true, false),
+    ] {
+        let mut config = full_config(None);
+        config.source.topics = topics.iter().map(ToString::to_string).collect();
+        config.sink.dlq_topic = "dead".into();
+        config.dlq.0.enabled = dlq;
+        if direct_in {
+            config.source.transport = Transport::Direct;
+            config.source.listen = "0.0.0.0:6000".into();
+        }
+        let validated = config.validate();
+        assert_eq!(
+            validated
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("sink.dlq_topic")),
+            refused,
+            "{topics:?}, direct in {direct_in}, dlq {dlq}: {validated:?}"
+        );
     }
 }
 
@@ -1382,48 +1542,6 @@ fn config_validation_accepts_no_drain_timeout() {
         .expect("absent drain_timeout should be valid (default derivation)");
 }
 
-#[test]
-fn config_validation_catches_pressure_threshold_above_one() {
-    let mut config = full_config(None);
-    config.scaling.pressure_threshold = 1.5;
-    let err = config.validate().unwrap_err();
-    assert!(
-        err.to_string().contains("pressure_threshold"),
-        "expected pressure_threshold validation error, got: {err}"
-    );
-}
-
-#[test]
-fn config_validation_catches_pressure_threshold_negative() {
-    let mut config = full_config(None);
-    config.scaling.pressure_threshold = -0.1;
-    let err = config.validate().unwrap_err();
-    assert!(
-        err.to_string().contains("pressure_threshold"),
-        "expected pressure_threshold validation error, got: {err}"
-    );
-}
-
-#[test]
-fn config_validation_accepts_pressure_threshold_boundaries() {
-    let mut config = full_config(None);
-
-    config.scaling.pressure_threshold = 0.0;
-    config
-        .validate()
-        .expect("pressure_threshold=0.0 should be valid");
-
-    config.scaling.pressure_threshold = 1.0;
-    config
-        .validate()
-        .expect("pressure_threshold=1.0 should be valid");
-
-    config.scaling.pressure_threshold = 0.5;
-    config
-        .validate()
-        .expect("pressure_threshold=0.5 should be valid");
-}
-
 /// A zero poll re-reads the transform files in a tight loop, and zero expiry
 /// ticks zero every merged gauge in the tick that sets it.
 #[test]
@@ -1745,9 +1863,6 @@ fn config_with_all_fields_populated_validates() {
             level: "debug".into(),
             format: "text".into(),
         },
-        scaling: ScalingConfig {
-            pressure_threshold: 0.7,
-        },
         reload: ReloadConfig {
             enabled: true,
             poll_interval_secs: 15,
@@ -1780,9 +1895,6 @@ fn config_multiple_validation_errors_reports_first() {
             compression: "bzip2".into(), // Invalid
             ..Default::default()
         },
-        scaling: ScalingConfig {
-            pressure_threshold: 5.0, // Invalid
-        },
         ..Default::default()
     };
     let err = config.validate().unwrap_err();
@@ -1813,13 +1925,12 @@ fn config_empty_file_loads_defaults() {
     let path = dir.path().join("empty.yaml");
     fs::write(&path, "").unwrap();
 
-    // Empty YAML is valid -- deserialises as null, which should either
-    // produce defaults or an error (both acceptable)
-    let _ = load_config(Some(path.to_str().unwrap()));
+    let config = load_config(Some(path.to_str().unwrap())).unwrap();
+    assert_eq!(config, Config::default());
 }
 
 #[test]
-fn config_unknown_fields_are_rejected() {
+fn config_unknown_nested_keys_are_ignored_and_the_rest_loads() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("extra.yaml");
     fs::write(
@@ -1839,14 +1950,9 @@ sink:
     )
     .unwrap();
 
-    // serde strict mode should reject unknown fields
-    let result = load_config(Some(path.to_str().unwrap()));
-    // If serde is not in deny_unknown_fields mode, this passes -- that's a finding
-    // Either way, the test documents the current behaviour
-    if let Ok(config) = result {
-        // At minimum the known fields should be correct
-        assert_eq!(config.pipeline.name, "test");
-    }
+    let config = load_config(Some(path.to_str().unwrap())).unwrap();
+    assert_eq!(config.pipeline.name, "test");
+    assert_eq!(config.sink.topic, "out");
 }
 
 #[test]
@@ -2086,8 +2192,7 @@ fn the_emitted_schema_lists_every_transport_name_the_file_reads() {
 /// A raw `librdkafka_options` entry that weakens the transport.
 ///
 /// Over a big dial the derived-key check refuses it outright. With the big
-/// dials off, the floor judges the typed protocol, PLAINTEXT, which production
-/// refuses whatever the raw map says -- scalo judges typed fields only.
+/// dials off, scalo's floor refuses it in every environment.
 #[test]
 fn a_raw_librdkafka_security_override_that_weakens_the_transport_is_refused() {
     let mut config = full_config(None);
@@ -2113,12 +2218,9 @@ fn a_raw_librdkafka_security_override_that_weakens_the_transport_is_refused() {
         ),
         ("sasl.mechanism".to_string(), "PLAIN".to_string()),
     ]);
-    // The raw map's own refusal, in any environment, arrives with the scalo bump.
-    assert_floor_refused(
-        validate_with_app_env(&config, Some("production")),
-        "sink",
-        "PLAINTEXT",
-    );
+    for app_env in [None, Some("production")] {
+        assert_floor_refused(validate_with_app_env(&config, app_env), "sink", "PLAIN");
+    }
 }
 
 /// The file a user-declared Kafka component is written into.

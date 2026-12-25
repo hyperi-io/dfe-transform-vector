@@ -45,18 +45,24 @@ for _ in $(seq 1 120); do
 done
 "#;
 
-/// Write the stand-in, a no-op transform and a bus-transport config into `dir`.
-pub(super) fn write_run_dir(
-    dir: &Path,
-    metrics_addr: &str,
-    exporter_addr: &str,
-) -> std::path::PathBuf {
+/// Write [`VECTOR_STAND_IN`] into `dir`, executable.
+pub(super) fn write_stand_in(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let stand_in = dir.join("vector-stand-in.sh");
     std::fs::write(&stand_in, VECTOR_STAND_IN).expect("write the Vector stand-in");
     std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in executable");
+    stand_in
+}
+
+/// Write the stand-in, a no-op transform and a bus-transport config into `dir`.
+pub(super) fn write_run_dir(
+    dir: &Path,
+    metrics_addr: &str,
+    exporter_addr: &str,
+) -> std::path::PathBuf {
+    let stand_in = write_stand_in(dir);
 
     let transforms = dir.join("transforms");
     std::fs::create_dir_all(&transforms).expect("transforms dir");
@@ -103,7 +109,7 @@ reload:
 
 /// Stop the supervisor with TERM, so it stops the stand-in in turn, and only
 /// then fall back to KILL.
-async fn stop(mut child: Child) {
+pub(super) async fn stop(mut child: Child) {
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
         let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
     }

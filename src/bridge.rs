@@ -48,10 +48,15 @@
 //!
 //! A record leaves without being delivered only when no resend could deliver
 //! it: one over the next stage's message-size ceiling, one nested too deep for
-//! Vector to decode, one in a run Vector rejects for good, or one the next stage
-//! dead-letters. Each goes to the DLQ, and its push is answered once the DLQ
-//! holds it. With `dlq.enabled` off it is dropped and counted in
+//! Vector to decode, one too large for the pod's memory once parsed, one with
+//! more values than the return listener takes, or one in a run Vector rejects
+//! for good. Each goes to the DLQ, and its push is answered
+//! once the DLQ holds it. With `dlq.enabled` off it is dropped and counted in
 //! `pipeline_dead_letters_dropped_total`.
+//!
+//! A record the next stage's listener refuses is retried like any other, because
+//! scalo's gRPC client gives a refusal for good and one that can clear the same
+//! answer.
 //!
 //! With `dlq.enabled`, two more records go to the DLQ: one that isn't JSON, at
 //! intake, and one a transform errored on, which Vector hands back through its
@@ -78,17 +83,22 @@
 //! Only the intake listener sheds pushes under the governor's pressure. The
 //! return listener is the only drain for everything the intake holds, so
 //! shedding it would stall the stage until the holds expired into duplicates.
-//! Both lease what they hold on the runtime's memory guard.
+//! Both lease what they hold on the runtime's memory guard. A parsed event can
+//! be many times its payload, so a run to Vector is held to a share of the
+//! guard's limit as well as to [`VECTOR_PUSH_BYTES`].
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use scalo::compression::Compression;
 use scalo::dlq::Dlq;
 use scalo::governor::UnifiedPressure;
+use scalo::logger::log_debounced;
 use scalo::memory::MemoryGuard;
 use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::grpc::{GrpcConfig, GrpcToken, GrpcTransport};
@@ -103,6 +113,7 @@ use scalo::worker::{BatchEngine, EngineError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::config::generate::DLQ_SERVICE;
 use crate::config::{Config, SinkConfig, SourceConfig, failed};
 use crate::{Error, Result};
 
@@ -148,6 +159,21 @@ pub fn send_timeout_ms() -> u64 {
 /// stays under that cap at several times its payload once encoded.
 pub const VECTOR_PUSH_BYTES: usize = 16 * 1024 * 1024;
 
+/// The part of the memory guard's limit one run to Vector may take once parsed:
+/// a seventh, 62 MiB in a 512 MiB pod (512 x 0.85 / 7), because the supervisor and
+/// Vector hold a run up to six times over between them, beside what each takes
+/// idle.
+const PARSED_RUN_SHARE: u64 = 7;
+
+/// The most values one event may hold: scalo's default `max_batch_records` with
+/// 1% to spare for the envelope, because the return listener refuses a message
+/// over that and Vector's sink retries the refusal for ever.
+const EVENT_VALUES_MAX: usize = 990_000;
+
+/// The least time between two WARNs about a dead letter, which every record of
+/// a push can be.
+const DEAD_LETTER_WARN_INTERVAL_MS: u64 = 10_000;
+
 /// Recursion levels Vector's decoder has left at an event's top `Value`:
 /// prost's limit of 100, less the `EventWrapper` and `Log` around it.
 ///
@@ -171,6 +197,37 @@ pub struct BridgeRuntime {
     pub dlq: Option<Arc<Dlq>>,
 }
 
+/// Spawn the DLQ both legs write to.
+///
+/// It runs on its own token, so it outlives the bridge and takes the dead
+/// letters of what the legs drain at shutdown.
+///
+/// # Errors
+///
+/// The DLQ can't be spawned from `config`, or is on and can't open its files:
+/// the first dead letter would hold its push for ever.
+pub async fn dead_letter_queue(config: &Config) -> Result<Dlq> {
+    let dlq = Dlq::spawn(&config.dlq.0, DLQ_SERVICE, None, CancellationToken::new())
+        .map_err(|e| Error::Config(format!("dlq: {e}")))?;
+    if config.dlq.0.enabled {
+        let dir = config.dlq.0.file.path.join(DLQ_SERVICE);
+        let refuse =
+            |e: String| Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()));
+        // An empty write fails where no backend started. A file that will not
+        // open is a WARN to scalo, which tries again at the first dead letter.
+        dlq.write_confirmed(Vec::new())
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("dlq.ndjson"))
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+    }
+    Ok(dlq)
+}
+
 /// The half that carries records INTO Vector.
 struct Inbound {
     /// Accepts `Transport/Push` from the rest of DFE.
@@ -179,6 +236,8 @@ struct Inbound {
     to_vector: Arc<VectorCompatClient>,
     /// Whether a record that isn't JSON is dead-lettered rather than wrapped.
     dead_letters: bool,
+    /// The most one run to Vector holds.
+    run_budget: RunSize,
 }
 
 /// The half that carries records OUT of Vector.
@@ -248,6 +307,8 @@ impl Bridge {
                 &format!("http://{}", bridge.to_vector),
                 send_timeout_ms(),
             )
+            // The leg never leaves loopback, so a codec only costs CPU.
+            .and_then(|client| client.with_compression(Compression::NONE))
             .map_err(|e| {
                 Error::Transport(format!(
                     "bridge.to_vector '{}' is not a usable endpoint: {e}",
@@ -264,6 +325,13 @@ impl Bridge {
                 upstream,
                 to_vector: Arc::new(to_vector),
                 dead_letters: config.dlq.0.enabled,
+                run_budget: RunSize {
+                    payload: VECTOR_PUSH_BYTES,
+                    parsed: runtime.memory_guard.as_ref().map_or(usize::MAX, |guard| {
+                        usize::try_from(guard.limit_bytes() / PARSED_RUN_SHARE)
+                            .unwrap_or(usize::MAX)
+                    }),
+                },
             })
         } else {
             None
@@ -451,6 +519,7 @@ async fn run_inbound(
 ) -> std::result::Result<(), EngineError> {
     let to_vector = &half.to_vector;
     let dead_letters = half.dead_letters;
+    let budget = half.run_budget;
     engine
         .pipeline(&half.upstream)
         .listener("inbound")
@@ -465,12 +534,23 @@ async fn run_inbound(
                 let to_vector = Arc::clone(to_vector);
                 let refusals = pieces.refusals();
                 async move {
-                    let sizes: Vec<usize> = records.iter().map(|r| r.payload.len()).collect();
+                    let sizes: Vec<RunSize> = records
+                        .iter()
+                        .map(|r| RunSize {
+                            payload: r.payload.len(),
+                            parsed: parsed_size(&r.payload, budget.parsed),
+                        })
+                        .collect();
                     // A push that can clear retries the whole batch, so a run
                     // Vector already took is sent again: duplicated, never lost.
-                    for run in runs_within(&sizes, VECTOR_PUSH_BYTES) {
-                        let (sent, events) =
-                            events_for_vector(&records[run], &refusals, dead_letters);
+                    for run in runs_within(&sizes, budget) {
+                        let (sent, events) = events_for_vector(
+                            &records[run.clone()],
+                            &sizes[run],
+                            budget.parsed,
+                            &refusals,
+                            dead_letters,
+                        );
                         if events.is_empty() {
                             continue;
                         }
@@ -516,24 +596,94 @@ fn dead_letter_rejected(records: &[&Record], reason: &str, refusals: &Refusals) 
     }
 }
 
-/// Consecutive runs of `sizes` whose totals stay within `budget`. A size over
+/// What records take on their way to Vector, in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunSize {
+    /// Their payloads.
+    payload: usize,
+    /// The values their payloads parse to.
+    parsed: usize,
+}
+
+/// Consecutive runs of `sizes` whose totals stay within `budget`. A record over
 /// the budget runs alone.
-fn runs_within(sizes: &[usize], budget: usize) -> Vec<Range<usize>> {
+fn runs_within(sizes: &[RunSize], budget: RunSize) -> Vec<Range<usize>> {
     let mut runs = Vec::new();
     let mut start = 0;
-    let mut total = 0_usize;
-    for (index, &size) in sizes.iter().enumerate() {
-        if index > start && total.saturating_add(size) > budget {
+    let mut total = RunSize::default();
+    for (index, size) in sizes.iter().enumerate() {
+        let grown = RunSize {
+            payload: total.payload.saturating_add(size.payload),
+            parsed: total.parsed.saturating_add(size.parsed),
+        };
+        let over = grown.payload > budget.payload || grown.parsed > budget.parsed;
+        if over && index > start {
             runs.push(start..index);
             start = index;
-            total = 0;
+            total = *size;
+        } else {
+            total = grown;
         }
-        total = total.saturating_add(size);
     }
     if start < sizes.len() {
         runs.push(start..sizes.len());
     }
     runs
+}
+
+/// The bytes `payload` takes as a parsed `Value`, its strings aside: exact where
+/// that could be over `budget`, else a ceiling that also counts the separators
+/// inside strings.
+pub fn parsed_size(payload: &[u8], budget: usize) -> usize {
+    // At most 6 a byte, so a block's sum fits a u8 and the loop vectorises.
+    let slots = |block: &[u8]| usize::from(block.iter().map(|&b| value_slots(b)).sum::<u8>());
+    let bytes = |slots: usize| slots.saturating_mul(size_of::<serde_json::Value>());
+    let (blocks, tail) = payload.as_chunks::<32>();
+    let ceiling = blocks.iter().map(|block| slots(block)).sum::<usize>() + slots(tail);
+    if bytes(ceiling) <= budget {
+        return bytes(ceiling);
+    }
+    // Any other payload is one value, or fails to parse at its first byte.
+    if !matches!(payload.trim_ascii_start().first(), Some(b'{' | b'[')) {
+        return bytes(1);
+    }
+    let mut exact = 0;
+    let mut quoted = false;
+    let mut rest = payload.iter();
+    while let Some(&byte) = rest.next() {
+        match byte {
+            b'"' => quoted = !quoted,
+            // The byte an escape covers can't end the string.
+            b'\\' if quoted => {
+                rest.next();
+            }
+            _ if !quoted => exact += usize::from(value_slots(byte)),
+            _ => {}
+        }
+    }
+    bytes(exact)
+}
+
+/// The `Value`s a structural byte makes room for: a list holds four from its
+/// first entry, an object about six with its index, and each separator adds one.
+fn value_slots(byte: u8) -> u8 {
+    u8::from(byte == b'[') * 4
+        + u8::from(byte == b'{') * 6
+        + u8::from(byte == b',')
+        + u8::from(byte == b':')
+}
+
+/// The values inside `value`, which Vector encodes as one repeated entry each.
+fn values_within(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.len() + fields.values().map(values_within).sum::<usize>()
+        }
+        serde_json::Value::Array(items) => {
+            items.len() + items.iter().map(values_within).sum::<usize>()
+        }
+        _ => 0,
+    }
 }
 
 /// Vector's `vector` sink to the next stage's Push listener.
@@ -576,7 +726,7 @@ async fn run_outbound(
                 let records: Vec<Record> = batch.records.clone();
                 let downstream = Arc::clone(downstream);
                 let refusals = pieces.refusals();
-                async move { send_to_next_stage(&downstream, &records, &refusals).await }
+                async move { send_to_next_stage(&*downstream, &records, &refusals).await }
             },
         )
         .await
@@ -585,37 +735,40 @@ async fn run_outbound(
 /// Send `records` to the next stage, or return the refusal the pipeline
 /// retries.
 ///
-/// A `FilteredDlq` answer to a batch names no record, so the batch is sent
-/// again one record at a time. A record the stage dead-letters goes back to
-/// the pipeline through `refusals`, which writes it to the DLQ before the
-/// source is released. Records already sent go out twice: a duplicate, never
-/// a loss.
-async fn send_to_next_stage(
-    downstream: &GrpcTransport,
+/// A `FilteredDlq` or `Reject` answer to a batch names no record, so the batch
+/// is sent again as two halves, down to the record that is refused by itself.
+/// That one goes back to the pipeline through `refusals`, which writes it to the
+/// DLQ before the source is released. Records already sent go out twice: a
+/// duplicate, never a loss.
+async fn send_to_next_stage<S: TransportSender>(
+    downstream: &S,
     records: &[Record],
     refusals: &Refusals,
 ) -> std::result::Result<(), EngineError> {
+    static LAST_WARN: AtomicU64 = AtomicU64::new(0);
     if records.is_empty() {
         return Ok(());
     }
-    match downstream.send_batch(records).await {
-        SendResult::Ok => return Ok(()),
-        SendResult::FilteredDlq => {}
-        refused => return Err(refusal(refused, records.len())),
-    }
-    for record in records {
-        let one = if records.len() == 1 {
-            SendResult::FilteredDlq
-        } else {
-            downstream.send_batch(std::slice::from_ref(record)).await
-        };
-        match one {
-            SendResult::Ok => {}
-            SendResult::FilteredDlq => {
-                warn!("next stage dead-lettered a record -- handing it to the DLQ");
-                refusals.dead_letter(record, "the next stage dead-lettered the record");
+    // The next part to send is last, so the parts go out in record order.
+    let mut parts = vec![records];
+    while let Some(part) = parts.pop() {
+        match (downstream.send_batch(part).await, part) {
+            (SendResult::Ok, _) => {}
+            (answer @ (SendResult::FilteredDlq | SendResult::Reject(_)), [record]) => {
+                let reason = match answer {
+                    SendResult::Reject(e) => format!("the next stage refused the record: {e}"),
+                    _ => "the sender to the next stage refused the record".to_owned(),
+                };
+                if log_debounced(&LAST_WARN, DEAD_LETTER_WARN_INTERVAL_MS) {
+                    warn!(%reason, "handing records to the DLQ");
+                }
+                refusals.dead_letter(record, reason);
             }
-            refused => return Err(refusal(refused, 1)),
+            (SendResult::FilteredDlq | SendResult::Reject(_), _) => {
+                let (first, second) = part.split_at(part.len() / 2);
+                parts.extend([second, first]);
+            }
+            (refused, _) => return Err(refusal(refused, part.len())),
         }
     }
     Ok(())
@@ -667,16 +820,37 @@ fn returned_dead_letter(payload: &[u8]) -> Option<FilteredDlqEntry> {
 }
 
 /// The records to send and their events, in step. A record handed to `refusals`
-/// for the DLQ is not sent: one nested too deep for Vector to decode, or, with
+/// for the DLQ is not sent: one whose size in `sizes` is over `parsed_budget`,
+/// which is never parsed, one nested too deep for Vector to decode, or, with
 /// `dead_letter_unparsed`, one that isn't JSON.
 fn events_for_vector<'a>(
     records: &'a [Record],
+    sizes: &[RunSize],
+    parsed_budget: usize,
     refusals: &Refusals,
     dead_letter_unparsed: bool,
 ) -> (Vec<&'a Record>, Vec<serde_json::Value>) {
+    static LAST_WARN: AtomicU64 = AtomicU64::new(0);
+    let refuse = |record: &Record, reason: String| {
+        if log_debounced(&LAST_WARN, DEAD_LETTER_WARN_INTERVAL_MS) {
+            warn!(%reason, "handing records to the DLQ");
+        }
+        refusals.dead_letter(record, reason);
+    };
     let mut sent = Vec::with_capacity(records.len());
     let mut events = Vec::with_capacity(records.len());
-    for record in records {
+    for (record, size) in records.iter().zip(sizes) {
+        if size.parsed > parsed_budget {
+            refuse(
+                record,
+                format!(
+                    "the record takes {} bytes parsed, over the {parsed_budget} the pod's \
+                     memory limit allows",
+                    size.parsed
+                ),
+            );
+            continue;
+        }
         let parsed = serde_json::from_slice::<serde_json::Value>(&record.payload);
         if let Err(e) = &parsed
             && dead_letter_unparsed
@@ -689,12 +863,22 @@ fn events_for_vector<'a>(
             continue;
         }
         let event = event_of(parsed.ok(), &record.payload);
-        if decodes_within(&event, VECTOR_EVENT_LEVELS) {
+        // The size counts at least one slot a value, so only a large one is walked.
+        let too_many = size.parsed > EVENT_VALUES_MAX * size_of::<serde_json::Value>()
+            && values_within(&event) > EVENT_VALUES_MAX;
+        if !decodes_within(&event, VECTOR_EVENT_LEVELS) {
+            refuse(
+                record,
+                "the event nests too deep for Vector to decode".to_owned(),
+            );
+        } else if too_many {
+            refuse(
+                record,
+                format!("the event holds over {EVENT_VALUES_MAX} values"),
+            );
+        } else {
             sent.push(record);
             events.push(event);
-        } else {
-            warn!("event nests too deep for Vector to decode -- handing it to the DLQ");
-            refusals.dead_letter(record, "the event nests too deep for Vector to decode");
         }
     }
     (sent, events)
@@ -735,6 +919,12 @@ pub fn is_enabled(config: &Config) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use scalo::transport::{
+        DeliveryGuarantee, PayloadFormat, RecordMeta, TransportBase, TransportResult,
+    };
+
     use super::*;
 
     #[test]
@@ -814,12 +1004,9 @@ mod tests {
         let (intake, ret) = (intake_hold(), return_hold());
         assert_eq!(send, Duration::from_millis(send_timeout_ms()));
         assert_eq!(
-            (intake, ret, send),
-            (
-                Duration::from_secs(18),
-                Duration::from_millis(16_500),
-                Duration::from_secs(15)
-            )
+            [intake, ret, send].map(|hold| hold.as_millis()),
+            [18_000, 16_500, 15_000],
+            "docs/direct-transport.md gives these holds"
         );
         assert!(
             intake > ret + Duration::from_secs(1),
@@ -893,13 +1080,193 @@ mod tests {
         }
     }
 
+    /// A run ends at whichever budget it fills first.
     #[test]
-    fn runs_stay_within_the_budget_and_an_oversize_record_runs_alone() {
-        assert_eq!(runs_within(&[], 10), Vec::<Range<usize>>::new());
-        assert_eq!(runs_within(&[3, 3, 3], 100), vec![0..3]);
-        assert_eq!(runs_within(&[5, 5, 5], 10), vec![0..2, 2..3]);
-        assert_eq!(runs_within(&[4, 20, 4], 10), vec![0..1, 1..2, 2..3]);
-        assert_eq!(runs_within(&[20], 10), vec![0..1]);
+    fn runs_stay_within_the_budgets_and_an_oversize_record_runs_alone() {
+        let payload = |payload| RunSize { payload, parsed: 0 };
+        let parsed = |parsed| RunSize { payload: 0, parsed };
+        for (sizes, budget, runs) in [
+            (&[][..], 10, &[][..]),
+            (&[3, 3, 3], 100, &[(0, 3)]),
+            (&[5, 5, 5], 10, &[(0, 2), (2, 3)]),
+            (&[4, 20, 4], 10, &[(0, 1), (1, 2), (2, 3)]),
+            (&[20, 1], 10, &[(0, 1), (1, 2)]),
+        ] {
+            for size in [&payload as &dyn Fn(usize) -> RunSize, &parsed] {
+                let sizes: Vec<RunSize> = sizes.iter().map(|&n| size(n)).collect();
+                let split: Vec<(usize, usize)> = runs_within(&sizes, size(budget))
+                    .into_iter()
+                    .map(|run| (run.start, run.end))
+                    .collect();
+                assert_eq!(split, runs, "{sizes:?}");
+            }
+        }
+    }
+
+    /// Separators inside a string make no value, so a long text is never taken
+    /// for a large record, and an escaped quote doesn't end the string.
+    #[test]
+    fn a_payload_is_sized_by_the_values_it_parses_to() {
+        let text = ",".repeat(1_000);
+        for (payload, slots) in [
+            (r#"{"a":[0,1],"b":{}}"#.to_owned(), 20),
+            (format!("[{}0]", "[0],".repeat(1_000)), 4 + 5 * 1_000),
+            (format!(r#"{{"message":"{text}"}}"#), 7),
+            (format!(r#"{{"message":"a\"{text}\\","b":0}}"#), 9),
+            (format!("{text} a line of text"), 1),
+        ] {
+            let bytes = slots * size_of::<serde_json::Value>();
+            assert_eq!(parsed_size(payload.as_bytes(), 0), bytes, "{payload:.60}");
+            assert!(
+                parsed_size(payload.as_bytes(), usize::MAX) >= bytes,
+                "the ceiling is under the exact size of {payload:.60}"
+            );
+        }
+    }
+
+    fn record(payload: impl Into<Bytes>) -> Record {
+        Record {
+            payload: payload.into(),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Json,
+            },
+        }
+    }
+
+    /// How many records `refusals` holds: its `Debug` is the only reader.
+    fn handed_back(refusals: &Refusals) -> usize {
+        let shown = format!("{refusals:?}");
+        let count: String = shown.chars().filter(char::is_ascii_digit).collect();
+        count.parse().expect("Refusals shows its count")
+    }
+
+    #[test]
+    fn a_record_vector_cannot_take_is_handed_back_and_the_rest_sent() {
+        let records = [
+            record(r#"{"id":1}"#),
+            record(format!(r#"{{"x":[{}0]}}"#, "0,".repeat(1_000))),
+            record(format!("{}1{}", r#"{"k":"#.repeat(40), "}".repeat(40))),
+            record("{oops not json"),
+            record(r#"{"id":2}"#),
+        ];
+        let budget = 1_000 * size_of::<serde_json::Value>();
+        let sizes: Vec<RunSize> = records
+            .iter()
+            .map(|r| RunSize {
+                payload: r.payload.len(),
+                parsed: parsed_size(&r.payload, budget),
+            })
+            .collect();
+        for (dead_letter_unparsed, sent_count, refused) in [(true, 2, 3), (false, 3, 2)] {
+            let refusals = Refusals::default();
+            let (sent, events) =
+                events_for_vector(&records, &sizes, budget, &refusals, dead_letter_unparsed);
+            assert_eq!(sent.len(), sent_count, "{events:?}");
+            assert_eq!(events.len(), sent_count);
+            assert_eq!(handed_back(&refusals), refused);
+        }
+
+        assert!(EVENT_VALUES_MAX < GrpcConfig::default().max_batch_records);
+        for (zeros, sent_count) in [(EVENT_VALUES_MAX - 1, 1), (EVENT_VALUES_MAX, 0)] {
+            let large = record(format!(r#"{{"x":[{}0]}}"#, "0,".repeat(zeros - 1)));
+            let sizes = [RunSize {
+                payload: large.payload.len(),
+                parsed: parsed_size(&large.payload, usize::MAX),
+            }];
+            let refusals = Refusals::default();
+            let (sent, _) = events_for_vector(
+                std::slice::from_ref(&large),
+                &sizes,
+                usize::MAX,
+                &refusals,
+                true,
+            );
+            assert_eq!(sent.len(), sent_count, "{zeros} zeros");
+            assert_eq!(handed_back(&refusals), 1 - sent_count);
+        }
+    }
+
+    /// Answers `answer` to every send that holds the record `bad`, takes the
+    /// rest, and logs what each send held.
+    struct Scripted {
+        answer: fn() -> SendResult,
+        sends: Mutex<Vec<String>>,
+    }
+
+    impl TransportBase for Scripted {
+        fn close(&self) -> impl Future<Output = TransportResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+        fn is_healthy(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn delivery_guarantee(&self) -> DeliveryGuarantee {
+            DeliveryGuarantee::Acknowledged
+        }
+    }
+
+    impl TransportSender for Scripted {
+        fn send(
+            &self,
+            _destination: &str,
+            _payload: Bytes,
+        ) -> impl Future<Output = SendResult> + Send {
+            std::future::ready(SendResult::Ok)
+        }
+
+        fn send_batch(&self, records: &[Record]) -> impl Future<Output = SendResult> + Send {
+            let held: Vec<_> = records
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.payload))
+                .collect();
+            let held = held.join(" ");
+            let refused = held.contains("bad");
+            self.sends.lock().expect("send log").push(held);
+            std::future::ready(if refused {
+                (self.answer)()
+            } else {
+                SendResult::Ok
+            })
+        }
+    }
+
+    /// A refused block is halved until the refused record is by itself, which
+    /// is the one handed back, in two sends a halving. One that can clear is
+    /// returned for the pipeline to retry.
+    #[tokio::test]
+    async fn a_refused_block_hands_back_only_the_record_that_is_refused() {
+        let filtered = || SendResult::FilteredDlq;
+        let rejected = || SendResult::Reject(TransportError::Send("no".into()));
+        let busy = || SendResult::Backpressured;
+        let halved = &["a bad c d", "a bad", "a", "bad", "c d"][..];
+        for (answer, block, sends, refused) in [
+            (filtered as fn() -> SendResult, "a bad c d", halved, 1),
+            (rejected, "a bad c d", halved, 1),
+            (filtered, "bad", &["bad"], 1),
+            (rejected, "bad", &["bad"], 1),
+            (filtered, "a c", &["a c"], 0),
+            (busy, "a bad c d", &["a bad c d"], 0),
+        ] {
+            let sender = Scripted {
+                answer,
+                sends: Mutex::default(),
+            };
+            let refusals = Refusals::default();
+            let records: Vec<Record> = block.split(' ').map(|r| record(r.to_owned())).collect();
+
+            let sent = send_to_next_stage(&sender, &records, &refusals).await;
+
+            let retried = matches!(answer(), SendResult::Backpressured);
+            assert_eq!(sent.is_err(), retried, "{block}: {sent:?}");
+            assert_eq!(*sender.sends.lock().expect("send log"), sends, "{block}");
+            assert_eq!(handed_back(&refusals), refused, "{block}");
+        }
     }
 
     /// The `listener` and `guarantee` of every `pipeline_delivery_guarantee`

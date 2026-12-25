@@ -10,9 +10,8 @@
 //!
 //! All metrics are registered on the `MetricsManager` owned by
 //! `scalo::cli::ServiceRuntime`. The runtime serves `/metrics`,
-//! `/livez`, and `/readyz` on `args.metrics_addr` -- this module no
-//! longer runs its own HTTP server, eliminating the previous double-bind
-//! against the same port.
+//! `/livez`, and `/readyz` on `args.metrics_addr`, so this module runs no
+//! HTTP server of its own.
 //!
 //! Vector's own metrics (transport, records, internal counters) are exposed
 //! by Vector's `prometheus_exporter` sink on
@@ -211,8 +210,7 @@ impl WrapperMetrics {
 /// Drive the lifecycle-state gauge from lifecycle transitions.
 ///
 /// Subscribes to the lifecycle watch channel and pushes a gauge update
-/// every time the state changes. Replaces the previous per-scrape update
-/// that ran inside the (now-deleted) metrics HTTP handler.
+/// every time the state changes.
 ///
 /// Spawns a background task and returns immediately. The task exits when
 /// the lifecycle drops all senders.
@@ -253,6 +251,7 @@ pub fn spawn_lifecycle_gauge_task(
 /// Spawns a background task and returns immediately. The task exits when
 /// the lifecycle drops all senders.
 pub fn spawn_circuit_gate_task(
+    metrics: Arc<WrapperMetrics>,
     lifecycle: &Lifecycle,
     sink_stalled: Arc<AtomicBool>,
     pressure: Option<Arc<scalo::ScalingPressure>>,
@@ -271,6 +270,7 @@ pub fn spawn_circuit_gate_task(
             let state = *rx.borrow_and_update();
             let open = !state.is_ready() || sink_stalled.load(Ordering::Relaxed);
             pressure.set_circuit_open(open);
+            metrics.service.scaling_circuit_open(open);
             if was != Some(open) {
                 debug!(?state, circuit_open = open, "scaling circuit gate updated");
                 was = Some(open);
