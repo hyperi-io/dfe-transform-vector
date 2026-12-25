@@ -218,7 +218,8 @@ fn failure_vrl(config: &Config) -> String {
     let unknown = vrl_string(&config.sink.topic);
     let destination = match config.source.topics.as_slice() {
         _ if config.source.transport.is_direct() => format!("destination = {unknown}"),
-        [only] => format!("destination = {}", vrl_string(only)),
+        [only] if !only.starts_with('^') => format!("destination = {}", vrl_string(only)),
+        // Many topics, or a `^` pattern: the record says which one it was read from.
         // A transform can have replaced the topic Vector's source wrote.
         _ => format!(
             "destination = truncate(to_string(.topic) ?? \"\", limit: {TOPIC_MAX_CHARS})\n\

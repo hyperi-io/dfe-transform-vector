@@ -123,6 +123,7 @@ pub fn event_step(push: &mut Push) -> (u64, u64) {
 pub fn depth_step(push: &mut Push) -> (u64, u64) {
     let mut sent = 0;
     for payload in &push.payloads {
+        std::hint::black_box(parsed_size(payload, RUN_BUDGET));
         if decodes_within(&as_event(payload), VECTOR_EVENT_LEVELS) {
             sent += 1;
         }
@@ -134,6 +135,7 @@ pub fn depth_step(push: &mut Push) -> (u64, u64) {
 pub fn wrap_step(push: &mut Push) -> (u64, u64) {
     let mut sent = 0;
     for payload in &push.payloads {
+        std::hint::black_box(parsed_size(payload, RUN_BUDGET));
         let event = as_event(payload);
         if decodes_within(&event, VECTOR_EVENT_LEVELS) {
             std::hint::black_box(json_to_event_wrapper(&event));

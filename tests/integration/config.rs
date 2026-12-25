@@ -403,6 +403,13 @@ fn config_validation_catches_offset_store_in_the_shared_profile() {
         err.to_string().contains("enable.auto.offset.store"),
         "refused for the wrong reason: {err}"
     );
+
+    let direct_source = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        let mut config = full_config(None);
+        config.source.transport = Transport::Direct;
+        config.validate()
+    });
+    direct_source.expect("no consumer stores an offset on a direct source");
 }
 
 /// A central librdkafka file that is there and won't parse stops startup.
@@ -421,6 +428,21 @@ fn config_validation_refuses_a_shared_section_that_isnt_a_mapping() {
 #[test]
 fn config_validation_refuses_a_shared_profile_that_isnt_a_mapping() {
     refuses_shared_profiles("producer:\n  production: 5\n");
+}
+
+/// With both ends direct nothing reads it, so it stops nothing.
+#[test]
+fn a_shared_profile_that_wont_parse_is_no_matter_with_no_kafka_end() {
+    let dir = shared_profiles("consumer: [");
+
+    with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        let mut config = full_config(None);
+        config.source.transport = Transport::Direct;
+        config.sink.transport = Transport::Direct;
+        config.sink.endpoint = "http://loader:6000".into();
+        config.validate()
+    })
+    .expect("no Kafka client to configure");
 }
 
 /// The central file is read once a process, so each caller is its own test.

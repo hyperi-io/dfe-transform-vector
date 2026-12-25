@@ -474,11 +474,13 @@ pub fn vector_binary_path() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
-/// Skip test if Vector binary is not available.
+/// Return from a test that needs Vector where no binary is available. Under CI
+/// that fails the test.
 #[allow(unused_macros)]
 macro_rules! skip_if_no_vector {
     () => {
         if $crate::common::vector_binary_path().is_none() {
+            $crate::common::require_service_in_ci("Vector", "scripts/fetch-vector.sh");
             eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
             return;
         }

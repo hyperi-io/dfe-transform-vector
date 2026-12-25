@@ -71,14 +71,19 @@ impl PressureFeed {
         }
     }
 
+    /// Feed the process's memory, which no exposition from Vector carries.
+    pub fn observe_memory(&self) {
+        self.pressure
+            .set_memory(self.memory.current_bytes(), self.memory.limit_bytes());
+    }
+
     /// Feed one exposition's totals, carried across Vector restarts.
     ///
     /// A healthy consumer's committed lag is what it read since the last commit,
     /// so that much comes off before the rest counts as waiting. The first
     /// exposition has no intake rate, and feeds no lag.
     pub fn observe(&mut self, derived: &Derived, now: Instant) {
-        self.pressure
-            .set_memory(self.memory.current_bytes(), self.memory.limit_bytes());
+        self.observe_memory();
         self.pressure
             .set_component(BUFFER_COMPONENT, derived.buffer_fill);
         let Some(commit_interval) = self.commit_interval else {
@@ -127,6 +132,14 @@ mod tests {
             PressureFeed::new(Arc::clone(&pressure), memory, config),
             pressure,
         )
+    }
+
+    /// The memory gate closes while Vector's exporter answers nothing.
+    #[test]
+    fn memory_raises_the_pressure_with_no_exposition() {
+        let (feed, pressure) = feed(&Config::default(), 90);
+        feed.observe_memory();
+        assert!((pressure.calculate() - 100.0).abs() < f64::EPSILON);
     }
 
     /// Two expositions 15 s apart at 20,000 records a second, so 100,000 of the

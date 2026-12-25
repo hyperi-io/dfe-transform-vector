@@ -973,6 +973,9 @@ pub fn spawn_vector_scrape_task(
                 }
                 Err(reason) => {
                     merger.age();
+                    if let Some(feed) = &scaling {
+                        feed.observe_memory();
+                    }
                     metrics.scrape_failures_total.increment(1);
                     let due = last_warn.is_none_or(|t| t.elapsed() >= WARN_EVERY);
                     if due {

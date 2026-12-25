@@ -32,7 +32,7 @@ dfe_source: "my_source"
 # -----------------------------------------------------------------------------
 # Source: the bus (Kafka topics) or direct (a scalo Push listener)
 # -----------------------------------------------------------------------------
-# One deployment runs one transport. On `direct` there is no broker: the
+# The source and the sink each pick a transport. On `direct` there is no broker: the
 # receiver or the fetcher pushes records straight at `listen`, and the
 # brokers/topics/group_id below are unused. See templates/bus.yaml and
 # templates/direct.yaml for the Vector pipeline each one produces.

@@ -1003,6 +1003,11 @@ mod tests {
         let send = Duration::from_millis(downstream_config(&SinkConfig::default()).send_timeout_ms);
         let (intake, ret) = (intake_hold(), return_hold());
         assert_eq!(send, Duration::from_millis(send_timeout_ms()));
+        assert_eq!(
+            [intake, ret, send].map(|hold| hold.as_millis()),
+            [18_000, 16_500, 15_000],
+            "docs/direct-transport.md gives these holds"
+        );
         assert!(
             intake > ret + Duration::from_secs(1),
             "the {ret:?} return hold leaves Vector no room inside the {intake:?} intake hold"

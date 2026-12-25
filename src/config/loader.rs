@@ -1072,8 +1072,6 @@ impl Config {
     /// Returns [`crate::Error::Validation`] naming the first field that is empty, out of range or inconsistent with the rest of the config.
     #[allow(clippy::too_many_lines, reason = "one flat sequence of field checks")]
     pub fn validate(&self) -> Result<()> {
-        super::kafka_defaults::check_central_file().map_err(crate::Error::Validation)?;
-
         // Pipeline
         if self.pipeline.name.is_empty() {
             return Err(crate::Error::Validation(
@@ -1085,6 +1083,9 @@ impl Config {
         // the result onward, or the reverse.
         let direct_in = self.source.transport.is_direct();
         let direct_out = self.sink.transport.is_direct();
+        if !(direct_in && direct_out) {
+            super::kafka_defaults::check_central_file().map_err(crate::Error::Validation)?;
+        }
         self.validate_bridge(direct_in, direct_out)?;
 
         // Source. Structural problems refuse. A valid config with no topics is a
@@ -1118,21 +1119,21 @@ impl Config {
             );
             client.allow_insecure_transport = self.source.allow_insecure_transport;
             Self::validate_kafka_floor("source", &client)?;
-        }
 
-        // Offsets stored at fetch rather than after the sink acknowledges are
-        // committed for records a crashed pod never produced. Every layer of
-        // the consumer options counts, the shared profile included.
-        if let Some(value) = super::generate::source_librdkafka_layers(&self.source)
-            .get("enable.auto.offset.store")
-            .filter(|v| librdkafka_true(v))
-        {
-            return Err(crate::Error::Validation(format!(
-                "the source consumer's enable.auto.offset.store is '{value}', from \
-                 source.librdkafka_options or the shared librdkafka profile: Vector stores \
-                 offsets after the sink acknowledges, and letting librdkafka store them on \
-                 fetch silently drops records on an unclean shutdown"
-            )));
+            // Offsets stored at fetch rather than after the sink acknowledges are
+            // committed for records a crashed pod never produced. Every layer of
+            // the consumer options counts, the shared profile included.
+            if let Some(value) = super::generate::source_librdkafka_layers(&self.source)
+                .get("enable.auto.offset.store")
+                .filter(|v| librdkafka_true(v))
+            {
+                return Err(crate::Error::Validation(format!(
+                    "the source consumer's enable.auto.offset.store is '{value}', from \
+                     source.librdkafka_options or the shared librdkafka profile: Vector stores \
+                     offsets after the sink acknowledges, and letting librdkafka store them on \
+                     fetch silently drops records on an unclean shutdown"
+                )));
+            }
         }
 
         // Source codec
