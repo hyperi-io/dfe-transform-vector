@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig};
 use scalo::tls::{CryptoProfile, KeyShare, ProfileSettings};
-use scalo::transport::kafka::{MESSAGE_MAX_BYTES, librdkafka_tls_settings};
+use scalo::transport::kafka::{
+    MESSAGE_MAX_BYTES, librdkafka_tls_settings, merge_librdkafka_layers,
+};
 use serde_json::{Map, Number, Value};
 use tracing::warn;
 
@@ -693,6 +695,7 @@ pub fn derived_source_options(source: &SourceConfig) -> Vec<(&'static str, &'sta
     }
     if sasl_mechanism(&source.sasl).is_some() {
         derived.push(("sasl.mechanism", "source.sasl.mechanism"));
+        derived.push(("sasl.mechanisms", "source.sasl.mechanism"));
     }
     if verification_off(&source.tls) {
         derived.push((
@@ -725,6 +728,7 @@ pub fn derived_sink_options(sink: &SinkConfig) -> Vec<(&'static str, &'static st
     }
     if sasl_mechanism(&sink.sasl).is_some() {
         derived.push(("sasl.mechanism", "sink.sasl.mechanism"));
+        derived.push(("sasl.mechanisms", "sink.sasl.mechanism"));
     }
     if verification_off(&sink.tls) {
         derived.push((
@@ -766,14 +770,12 @@ const SERVICE_PRODUCER_OVERRIDES: &[(&str, &str)] = &[
 /// and `source.tls`, which [`crate::config::Config::validate`] keeps out of
 /// `librdkafka_options`.
 #[must_use]
-pub fn source_librdkafka_layers(source: &SourceConfig) -> HashMap<String, String> {
-    let base = kafka_defaults::consumer_profile("production");
-    let user_overrides: HashMap<String, String> = source
-        .librdkafka_options
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    kafka_defaults::merge_layers(&base, SERVICE_CONSUMER_OVERRIDES, &user_overrides)
+pub fn source_librdkafka_layers(source: &SourceConfig) -> BTreeMap<String, String> {
+    merge_librdkafka_layers(&[
+        kafka_defaults::consumer_profile("production"),
+        kafka_defaults::profile_to_map(SERVICE_CONSUMER_OVERRIDES),
+        source.librdkafka_options.clone(),
+    ])
 }
 
 fn build_source_librdkafka(source: &SourceConfig) -> Mapping {
@@ -791,15 +793,12 @@ fn build_source_librdkafka(source: &SourceConfig) -> Mapping {
 /// `message.max.bytes` takes scalo's pipeline-wide ceiling where no layer sets
 /// it: librdkafka's own default of 1,000,000 bytes refuses a record every other
 /// stage carries.
-fn sink_librdkafka_layers(sink: &SinkConfig) -> HashMap<String, String> {
-    let base = kafka_defaults::producer_profile("production");
-    let user_overrides: HashMap<String, String> = sink
-        .librdkafka_options
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut merged =
-        kafka_defaults::merge_layers(&base, SERVICE_PRODUCER_OVERRIDES, &user_overrides);
+fn sink_librdkafka_layers(sink: &SinkConfig) -> BTreeMap<String, String> {
+    let mut merged = merge_librdkafka_layers(&[
+        kafka_defaults::producer_profile("production"),
+        kafka_defaults::profile_to_map(SERVICE_PRODUCER_OVERRIDES),
+        sink.librdkafka_options.clone(),
+    ]);
     merged
         .entry(MESSAGE_MAX_BYTES_KEY.to_string())
         .or_insert_with(|| pipeline_message_max_bytes().to_string());
@@ -1770,20 +1769,19 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
-        for (old, new) in [
-            ("ca_cert_file: /etc/tls/ca.pem", "tls.ca_paths"),
-            ("cert_file: /etc/tls/client.pem", "tls.client_cert_path"),
-            ("key_file: /etc/tls/client.key", "tls.client_key_path"),
-        ] {
+    fn a_tls_key_outside_the_section_fails_the_load_by_name() {
+        for key in ["ca_cert_file", "cert_file", "key_file"] {
             let err = scalo::yaml::from_str::<TlsConfig>(
-                &format!("enabled: true\n{old}\n"),
+                &format!("enabled: true\n{key}: /etc/tls/file.pem\n"),
                 "tls.yaml",
                 scalo::yaml::Profile::Trusted,
             )
             .unwrap_err()
             .to_string();
-            assert!(err.contains(new), "{old}: {err}");
+            assert!(
+                err.contains(key) && err.contains("client_cert_path"),
+                "{key}: {err}"
+            );
         }
     }
 

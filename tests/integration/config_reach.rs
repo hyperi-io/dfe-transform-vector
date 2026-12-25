@@ -175,24 +175,6 @@ fn the_assembled_exporter_binds_the_configured_address() {
 // Config the runtime cannot honour must be refused, not absorbed
 // ---------------------------------------------------------------------------
 
-/// Nothing on the run path resolves a Vector version or downloads a binary --
-/// `spawn_vector` runs `vector.binary`. Accepting `latest` would hand back the
-/// pre-shipped binary while the config claimed otherwise.
-#[test]
-fn a_version_source_the_runtime_cannot_honour_is_refused() {
-    for source in ["latest", "stable", "0.56", "0.56.0", "lastest", ""] {
-        let mut config = valid_config();
-        config.vector.version_source = source.into();
-        let err = config
-            .validate()
-            .expect_err("a version_source nothing acts on must be refused");
-        assert!(
-            err.to_string().contains("vector.version_source"),
-            "error should name the key, got: {err}"
-        );
-    }
-}
-
 /// `logging.level` and `logging.format` are enum-shaped strings that now reach
 /// scalo's parsers. A typo has to be named as a config error, not surface as
 /// `invalid log level: infp` from somewhere with no config key in it.
@@ -218,11 +200,12 @@ fn a_misspelt_logging_value_is_named_as_a_config_error() {
 /// there would be written into the Vector config as plain text.
 #[test]
 fn a_librdkafka_option_the_generator_overwrites_or_a_credential_is_refused() {
-    let cases: [(&str, &str, &str); 9] = [
+    let cases: [(&str, &str, &str); 10] = [
         ("sink", "compression.type", "sink.compression"),
         ("sink", "compression.codec", "sink.compression"),
         ("sink", "security.protocol", "sink.sasl.enabled"),
         ("source", "sasl.mechanism", "source.sasl.mechanism"),
+        ("sink", "sasl.mechanisms", "sink.sasl.mechanism"),
         ("sink", "sasl.password", "sink.sasl"),
         ("source", "ssl.key.password", "source.sasl"),
         ("sink", "ssl.key.pem", "sink.sasl"),
@@ -275,13 +258,6 @@ fn a_librdkafka_option_the_generator_leaves_alone_is_accepted() {
     config
         .validate()
         .expect("skip_verify is off, so nothing derives the verification switch");
-}
-
-#[test]
-fn preshipped_is_the_version_source_that_validates() {
-    let config = valid_config();
-    assert_eq!(config.vector.version_source, "preshipped");
-    config.validate().expect("the default must validate");
 }
 
 // ---------------------------------------------------------------------------

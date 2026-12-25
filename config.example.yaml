@@ -158,10 +158,6 @@ dfe_source: "my_source"
 #   # the image ships, so set it only beside a binary you supply.
 #   version: "<vector release>"
 #   version_check: "strict"           # strict, warn, disabled
-#   # The supervisor runs `binary` and never fetches one, so `preshipped` is
-#   # the only value accepted. To run a different Vector, point `binary` at it
-#   # and set `version` to match.
-#   version_source: "preshipped"
 
 # -----------------------------------------------------------------------------
 # Metrics endpoint
@@ -194,14 +190,13 @@ logging:
 # -----------------------------------------------------------------------------
 # Scaling pressure
 # -----------------------------------------------------------------------------
-# NOTHING IN THIS APP READS `pressure_threshold`. It is accepted for parity
-# with the `scaling:` block every DFE service takes, and range-checked. scalo's
-# runtime reads its own `enabled` and `memory_gate_threshold` keys from this
-# block for the scaling_pressure gauge, which reads what waits on the source,
-# the sink buffer and pod memory. docs/vector.md says how each counts.
+# scalo's runtime reads `enabled` and `memory_gate_threshold` from this block for
+# the scaling_pressure gauge, which reads what waits on the source, the sink
+# buffer and pod memory. docs/vector.md says how each counts.
 #
 # What scales this app is the chart's KEDA ScaledObject: CPU, plus any trigger
 # a deployment adds. The subprocess circuit pins scaling_pressure to 0 while
 # Vector is down, which matters only to a trigger that reads it.
 # scaling:
-#   pressure_threshold: 0.8
+#   enabled: true
+#   memory_gate_threshold: 0.8

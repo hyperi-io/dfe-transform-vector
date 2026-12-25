@@ -125,18 +125,6 @@ pub struct TlsConfig {
     /// A named widening of `profile` for a broker the profile alone can't
     /// reach, as scalo's `tls.exception`.
     pub exception: Option<scalo::tls::TlsException>,
-    /// Removed: `ca_paths`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_ca_cert_file")]
-    #[schemars(skip)]
-    pub ca_cert_file: (),
-    /// Removed: `client_cert_path`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_cert_file")]
-    #[schemars(skip)]
-    pub cert_file: (),
-    /// Removed: `client_key_path`.
-    #[serde(default, skip_serializing, deserialize_with = "removed_key_file")]
-    #[schemars(skip)]
-    pub key_file: (),
 }
 
 impl TlsConfig {
@@ -171,45 +159,6 @@ where
         OneOrMany::One(path) => vec![path],
         OneOrMany::Many(paths) => paths,
     })
-}
-
-fn removed_ca_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.ca_cert_file was removed: list the CA file in tls.ca_paths, with tls.trust: bundle",
-    )
-}
-
-fn removed_cert_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.cert_file was removed: use tls.client_cert_path",
-    )
-}
-
-fn removed_key_file<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_removed_key(
-        deserializer,
-        "tls.key_file was removed: use tls.client_key_path",
-    )
-}
-
-/// Fail the load with `message` whenever a removed key is present.
-fn refuse_removed_key<'de, D>(deserializer: D, message: &str) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde::de::IgnoredAny::deserialize(deserializer)?;
-    Err(<D::Error as serde::de::Error>::custom(message))
 }
 
 /// Message decoding configuration.
@@ -248,13 +197,6 @@ impl Default for DecodingConfig {
 /// - `logging.*` -- tracing subscriber configured at startup
 /// - `reload.poll_interval_secs` -- captured at reload loop start
 /// - `dlq.*` -- the bridge's dead-letter queue is spawned at startup
-///
-/// **Read by nothing in this process:**
-/// - `scaling.pressure_threshold` -- no reader. The chart's KEDA ScaledObject
-///   scales on CPU, plus any trigger a deployment adds, such as one on the
-///   `scaling_pressure` gauge [`crate::metrics::pressure`] feeds. scalo's
-///   runtime reads its own `scaling.enabled` and `scaling.memory_gate_threshold`
-///   from the cascade, not this key.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -284,8 +226,6 @@ pub struct Config {
     pub metrics: MetricsConfig,
     /// Logging. **Requires restart** (subscriber configured at startup).
     pub logging: LoggingConfig,
-    /// KEDA scaling pressure. **Requires restart.**
-    pub scaling: ScalingConfig,
     /// Hot-reload configuration. **Requires restart** (poll interval captured at start).
     pub reload: ReloadConfig,
     /// Where a record that fails, or that the next stage would refuse for
@@ -781,16 +721,6 @@ pub struct VectorConfig {
     pub version: String,
     /// Version check mode: strict, warn, disabled.
     pub version_check: String,
-    /// Where the Vector binary comes from. `preshipped` is the only value the
-    /// runtime can honour.
-    ///
-    /// This process never acquires a binary: it runs [`binary`](Self::binary)
-    /// and nothing else, so `validate()` rejects any other value rather than
-    /// let the config claim a source it doesn't use.
-    ///
-    /// To run a different Vector, point [`binary`](Self::binary) at it and set
-    /// [`version`](Self::version) to match.
-    pub version_source: String,
 }
 
 impl Default for VectorConfig {
@@ -804,7 +734,6 @@ impl Default for VectorConfig {
             log_level: "info".to_string(),
             version: crate::deployment::VECTOR_VERSION.to_string(),
             version_check: "strict".to_string(),
-            version_source: "preshipped".to_string(),
         }
     }
 }
@@ -884,26 +813,6 @@ impl Default for ReloadConfig {
         Self {
             enabled: true,
             poll_interval_secs: 30,
-        }
-    }
-}
-
-/// KEDA scaling pressure configuration.
-///
-/// Present for parity with the `scaling:` block every DFE service accepts.
-/// Nothing in this process reads it -- see the "read by nothing" note on
-/// [`Config`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct ScalingConfig {
-    /// Scaling pressure threshold (0.0-1.0). Range-checked, not consumed.
-    pub pressure_threshold: f64,
-}
-
-impl Default for ScalingConfig {
-    fn default() -> Self {
-        Self {
-            pressure_threshold: 0.8,
         }
     }
 }
@@ -1042,18 +951,9 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "VECTOR_VERSION_CHECK") {
             self.vector.version_check = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "VECTOR_VERSION_SOURCE") {
-            self.vector.version_source = v;
-        }
-
         // Metrics
         if let Some(v) = flat_env::flat_env_string(prefix, "METRICS_ADDRESS") {
             self.metrics.address = v;
-        }
-
-        // Scaling
-        if let Some(v) = flat_env::flat_env_parsed::<f64>(prefix, "SCALING_PRESSURE_THRESHOLD") {
-            self.scaling.pressure_threshold = v;
         }
     }
 }
@@ -1370,19 +1270,6 @@ impl Config {
             )));
         }
 
-        // `spawn_vector` runs `vector.binary` and nothing resolves or downloads
-        // one, so any other source would quietly get the pre-shipped binary.
-        if self.vector.version_source.trim() != "preshipped" {
-            return Err(crate::Error::Validation(format!(
-                "vector.version_source must be 'preshipped', got '{}'. This \
-                 process runs vector.binary and never acquires one, so any \
-                 other source would silently resolve to the pre-shipped \
-                 binary. Point vector.binary at the Vector you want and set \
-                 vector.version to match.",
-                self.vector.version_source
-            )));
-        }
-
         // Logging level and format reach scalo's logger via
         // `fill_common_args`, which parses them and aborts startup on a bad
         // value. Catch it here so the message names the config key.
@@ -1420,14 +1307,6 @@ impl Config {
             return Err(crate::Error::Validation(
                 "metrics.vector_metrics_expiry_ticks must be at least 1".into(),
             ));
-        }
-
-        // Scaling pressure threshold must be in [0.0, 1.0]
-        if !(0.0..=1.0).contains(&self.scaling.pressure_threshold) {
-            return Err(crate::Error::Validation(format!(
-                "scaling.pressure_threshold must be between 0.0 and 1.0, got {}",
-                self.scaling.pressure_threshold
-            )));
         }
 
         Ok(())

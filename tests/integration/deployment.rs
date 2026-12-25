@@ -265,9 +265,10 @@ fn contract_uses_standard_mount_path() {
     );
 }
 
-/// The macOS checksum the fetch script pins is for the Vector this image ships.
+/// The fetch script's macOS pin names the Vector this image ships. The fetch
+/// checks the hash beside it.
 #[test]
-fn the_macos_checksum_is_for_the_shipped_vector() {
+fn the_macos_pin_names_the_shipped_version() {
     let script = include_str!("../../scripts/fetch-vector.sh");
     let pin = script
         .lines()

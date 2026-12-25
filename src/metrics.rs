@@ -253,6 +253,7 @@ pub fn spawn_lifecycle_gauge_task(
 /// Spawns a background task and returns immediately. The task exits when
 /// the lifecycle drops all senders.
 pub fn spawn_circuit_gate_task(
+    metrics: Arc<WrapperMetrics>,
     lifecycle: &Lifecycle,
     sink_stalled: Arc<AtomicBool>,
     pressure: Option<Arc<scalo::ScalingPressure>>,
@@ -271,6 +272,7 @@ pub fn spawn_circuit_gate_task(
             let state = *rx.borrow_and_update();
             let open = !state.is_ready() || sink_stalled.load(Ordering::Relaxed);
             pressure.set_circuit_open(open);
+            metrics.service.scaling_circuit_open(open);
             if was != Some(open) {
                 debug!(?state, circuit_open = open, "scaling circuit gate updated");
                 was = Some(open);

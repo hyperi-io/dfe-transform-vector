@@ -31,6 +31,7 @@ use dfe_transform_vector::config::loader::{
 };
 use dfe_transform_vector::config::validate::{validate_args, vector_validate};
 use dfe_transform_vector::vector::spawn_vector;
+use scalo::compression::Compression;
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
@@ -46,6 +47,7 @@ use scalo::worker::BatchEngine;
 use scalo::worker::engine::BatchProcessingConfig;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use tonic::transport::server::TcpIncoming;
 
 use crate::common;
 
@@ -323,24 +325,25 @@ impl VectorService for StandInVector {
     }
 }
 
-/// Serve a [`StandInVector`] answering `code` on `addr`, and return its push
+/// Serve a [`StandInVector`] answering `code`, and return its address and push
 /// log.
-async fn stand_in_vector(addr: &str, code: tonic::Code) -> Arc<Mutex<Vec<usize>>> {
+async fn stand_in_vector(code: tonic::Code) -> (String, Arc<Mutex<Vec<usize>>>) {
     let pushes = Arc::new(Mutex::new(Vec::new()));
-    // The bridge's client sends gzip, which Vector's source accepts.
+    // It reads no codec, so a compressed push fails.
     let service = VectorServer::new(StandInVector {
         code,
         pushes: Arc::clone(&pushes),
-    })
-    .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
-    let bind: std::net::SocketAddr = addr.parse().expect("stand-in address");
+    });
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("loopback address"))
+        .expect("bind the stand-in");
+    let addr = incoming.local_addr().expect("local addr").to_string();
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(service)
-            .serve(bind),
+            .serve_with_incoming(incoming),
     );
-    wait_for_port(addr).await;
-    pushes
+    wait_for_port(&addr).await;
+    (addr, pushes)
 }
 
 /// Vector's `vector` source answers `DataLoss` when a sink it feeds rejected the
@@ -362,7 +365,8 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
         // Inbound only: the far end of the push is the stand-in.
         config.sink.transport = Transport::Bus;
         config.sink.topic = "orders_load".into();
-        let pushes = stand_in_vector(&config.bridge.to_vector, code).await;
+        let (to_vector, pushes) = stand_in_vector(code).await;
+        config.bridge.to_vector = to_vector;
 
         let dlq_dir = work.path().join("dlq");
         let dlq_config = file_dlq(&dlq_dir);
@@ -618,9 +622,9 @@ const DEPTH_EDGES: [(usize, usize, bool); 4] =
 #[tokio::test]
 async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     // The stand-in decodes with the same prost limit, so it measures each edge.
-    let addr = format!("127.0.0.1:{}", free_port());
-    stand_in_vector(&addr, tonic::Code::Ok).await;
+    let (addr, _) = stand_in_vector(tonic::Code::Ok).await;
     let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+        .and_then(|client| client.with_compression(Compression::NONE))
         .expect("client to the stand-in");
     for (objects, arrays, decodes) in DEPTH_EDGES {
         let event: serde_json::Value =
@@ -645,7 +649,8 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     // Inbound only: the far end of the push is the stand-in.
     config.sink.transport = Transport::Bus;
     config.sink.topic = "orders_load".into();
-    let pushes = stand_in_vector(&config.bridge.to_vector, tonic::Code::Ok).await;
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
     let bridge = Bridge::build(&config, lent()).await.expect("bridge binds");
     let stop = CancellationToken::new();
     let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
@@ -872,7 +877,8 @@ async fn the_binary_runs_the_bridge_on_the_runtime_engine_and_dlq() {
     let mut config = direct_config(&work, &vector.to_string_lossy());
     config.sink.endpoint = format!("http://127.0.0.1:{}", free_port());
     // That process binds nothing, so this one takes Vector's source address.
-    let pushes = stand_in_vector(&config.bridge.to_vector, tonic::Code::Ok).await;
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
     let (app, ops) = start_binary(&work, &config).await;
 
     let (_, body) = common::reqwest_lite(&format!("http://{ops}/metrics")).await;
@@ -954,6 +960,20 @@ async fn a_failed_record_left_in_a_disk_buffer_is_dead_lettered_after_a_restart(
         .send_events(&[serde_json::json!({"id": "vrl", "n": "x"})])
         .await
         .expect("Vector buffers the failed record");
+    // Vector answers before it writes the buffer file, and a kill between the
+    // two loses the record.
+    let buffered = work
+        .path()
+        .join("data/buffer/v2/dfe_sink/buffer-data-0.dat");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&buffered).map_or(0, |file| file.len()) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing reached {}",
+            buffered.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     vector.kill().await.expect("kill Vector");
 
     let (app, _) = start_binary(&work, &config).await;

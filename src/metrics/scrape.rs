@@ -201,9 +201,7 @@ impl Derived {
 /// Fetch the exposition from Vector's `prometheus_exporter`.
 ///
 /// Raw HTTP/1.1 over TCP: the request is one line and the response is read to
-/// EOF under `Connection: close`. scalo's `HttpClient` is no substitute: it
-/// reads `HTTP_PROXY`, so with one set it sends this loopback GET to the proxy
-/// and every scrape fails.
+/// EOF under `Connection: close`.
 ///
 /// # Errors
 ///
@@ -403,8 +401,8 @@ impl Rebased {
 /// [`Derived`] carried across Vector restarts, for the counters the app
 /// publishes.
 ///
-/// The per-process totals stay as they are for [`SinkProgress`] and
-/// [`DeadLetterDrops`], which detect a restart themselves.
+/// The per-process totals stay as they are for [`SinkProgress`], because a
+/// record a dead Vector held is never delivered by the next one.
 #[derive(Debug, Default)]
 pub struct LifetimeTotals {
     received: Rebased,
@@ -772,9 +770,8 @@ pub fn apply_derived(metrics: &WrapperMetrics, derived: &Derived) {
 /// Counts one of Vector's drop totals in scalo's dead-letter drop counter,
 /// each drop once.
 ///
-/// Vector's discard counters are running totals, so each exposition adds only
-/// what grew since the last one. A total below the last is a restarted Vector
-/// counting from zero again, and all of it is new.
+/// Each exposition adds only what the total grew by since the last one, so it
+/// takes the totals [`LifetimeTotals::carry`] keeps across restarts.
 #[derive(Debug)]
 pub struct DeadLetterDrops {
     /// The `reason` label the drops are counted under.
@@ -809,21 +806,11 @@ impl DeadLetterDrops {
         }
     }
 
-    /// Vector was restarted: its next total is all new drops.
-    pub fn restarted(&mut self) {
-        self.seen = 0.0;
-    }
-
     /// Count the drops since the last exposition, and return how many.
     pub fn record(&mut self, derived: &Derived) -> u64 {
         let total = (self.total)(derived);
-        let fresh = if total >= self.seen {
-            total - self.seen
-        } else {
-            total
-        };
+        let fresh = to_u64(total - self.seen);
         self.seen = total;
-        let fresh = to_u64(fresh);
         count_dropped_dead_letters(self.reason, fresh);
         fresh
     }
@@ -952,9 +939,6 @@ pub fn spawn_vector_scrape_task(
             if fetched.is_ok() && pid.is_some() && scraped_pid.is_some() && pid != scraped_pid {
                 merger.restarted();
                 lifetime.restarted();
-                for drops in &mut dead_letters {
-                    drops.restarted();
-                }
             }
             match fetched {
                 Ok(body) => {
@@ -966,7 +950,7 @@ pub fn spawn_vector_scrape_task(
                         feed.observe(&carried, Instant::now());
                     }
                     for drops in &mut dead_letters {
-                        drops.record(&derived);
+                        drops.record(&carried);
                     }
                     let now_stalled = progress.observe(&derived, Instant::now());
                     if stalled.swap(now_stalled, Ordering::Relaxed) != now_stalled {
@@ -1203,8 +1187,7 @@ vector_component_discarded_events_total{component_id=\"dfe_failed\",intentional=
     }
 
     /// The size cap's running total reaches scalo's drop counter once: each
-    /// exposition adds what grew, and a restarted Vector's fresh total counts
-    /// whole.
+    /// exposition adds what grew.
     #[test]
     fn size_cap_drops_count_once_each_across_expositions() {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -1215,7 +1198,7 @@ vector_component_discarded_events_total{component_id=\"dfe_failed\",intentional=
             ..Derived::default()
         };
 
-        for (total, fresh) in [(3.0, 3), (3.0, 0), (5.0, 2), (1.0, 1), (0.0, 0)] {
+        for (total, fresh) in [(3.0, 3), (3.0, 0), (5.0, 2)] {
             let counted = metrics::with_local_recorder(&recorder, || drops.record(&at(total)));
             assert_eq!(counted, fresh, "at a total of {total}");
             assert_eq!(
@@ -1240,7 +1223,7 @@ vector_component_discarded_events_total{component_id=\"dfe_failed\",intentional=
             ..Derived::default()
         };
 
-        for (total, fresh) in [(4.0, 4), (4.0, 0), (10.0, 6), (2.0, 2)] {
+        for (total, fresh) in [(4.0, 4), (4.0, 0), (10.0, 6)] {
             let counted = metrics::with_local_recorder(&recorder, || drops.record(&at(total)));
             assert_eq!(counted, fresh, "at a total of {total}");
             assert_eq!(
@@ -1607,13 +1590,12 @@ vector_rtt_seconds_count 9
         let mut drops = DeadLetterDrops::rejected();
 
         let (published, dropped) = metrics::with_local_recorder(&recorder, || {
-            let before = merger.merge(&exposition(100));
-            let first = (lifetime.carry(&before).sent, drops.record(&before));
+            let before = lifetime.carry(&merger.merge(&exposition(100)));
+            let first = (before.sent, drops.record(&before));
             merger.restarted();
             lifetime.restarted();
-            drops.restarted();
-            let after = merger.merge(&exposition(150));
-            let second = (lifetime.carry(&after).sent, drops.record(&after));
+            let after = lifetime.carry(&merger.merge(&exposition(150)));
+            let second = (after.sent, drops.record(&after));
             ([first.0, second.0], [first.1, second.1])
         });
         assert_eq!(published, [100.0, 250.0], "the app's own total");

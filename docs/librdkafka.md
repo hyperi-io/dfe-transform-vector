@@ -40,7 +40,7 @@ A few keys are derived from the big dials and written after the merge, so `librd
 |---|---|---|
 | `compression.type`, `compression.codec` | `sink.compression` | always, on the sink, as Vector's `compression` field |
 | `security.protocol` | `{source,sink}.sasl.enabled` + `.tls.enabled` | either is on |
-| `sasl.mechanism` | `{source,sink}.sasl.mechanism` | SASL is on |
+| `sasl.mechanism`, `sasl.mechanisms` | `{source,sink}.sasl.mechanism` | SASL is on |
 | `enable.ssl.certificate.verification` | `{source,sink}.tls.skip_verify` | TLS is on and verification is skipped |
 | `ssl.cipher.suites` | `{source,sink}.tls.profile` | TLS is on |
 | `ssl.curves.list`, `ssl.sigalgs.list` | `{source,sink}.tls.profile` | TLS is on and the profile is `cnsa2` or `cnsa2-strict` |
@@ -156,7 +156,7 @@ Only the `production` profile of each side is read. A profile in the file replac
 The code and the references behind this page:
 
 - Profile constants: [scalo-rs src/kafka_config.rs](https://github.com/hyperi-io/scalo-rs/blob/main/src/kafka_config.rs)
-- Central file loader: `src/config/kafka_defaults.rs` (`consumer_profile()`, `producer_profile()`, the `OnceLock` cache, `merge_layers()`)
+- Central file loader: `src/config/kafka_defaults.rs` (`consumer_profile()`, `producer_profile()`, the `OnceLock` cache)
 - Layer merge and derived keys: `src/config/generate.rs` (`build_source_librdkafka`, `build_sink_librdkafka`, `SERVICE_CONSUMER_OVERRIDES`, `SERVICE_PRODUCER_OVERRIDES`)
 - Config fields: `src/config/loader.rs` (`SourceConfig.librdkafka_options`, `SinkConfig.librdkafka_options`)
 - [librdkafka CONFIGURATION.md](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) -- every property, with its default

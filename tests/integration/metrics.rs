@@ -158,6 +158,7 @@ async fn circuit_gate_tracks_vector_health() {
 
     let stalled = Arc::new(AtomicBool::new(false));
     let handle = dfe_transform_vector::metrics::spawn_circuit_gate_task(
+        Arc::new(WrapperMetrics::register(metrics_manager(), "gate-test")),
         &lifecycle,
         stalled.clone(),
         Some(pressure.clone()),

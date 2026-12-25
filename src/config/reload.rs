@@ -597,14 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_scaling_change_requires_restart() {
-        let old = base_config();
-        let mut new = old.clone();
-        new.scaling.pressure_threshold = 0.5;
-        assert_eq!(classify_change(&old, &new), ChangeKind::Unsafe);
-    }
-
-    #[test]
     fn classify_reload_change_requires_restart() {
         let old = base_config();
         let mut new = old.clone();

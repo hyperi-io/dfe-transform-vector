@@ -75,7 +75,6 @@ fn full_config(transforms_dir: Option<String>) -> Config {
         vector: VectorConfig::default(),
         metrics: MetricsConfig::default(),
         logging: LoggingConfig::default(),
-        scaling: ScalingConfig::default(),
         reload: ReloadConfig::default(),
         dlq: DeadLetterConfig::default(),
     }
@@ -1429,48 +1428,6 @@ fn config_validation_accepts_no_drain_timeout() {
         .expect("absent drain_timeout should be valid (default derivation)");
 }
 
-#[test]
-fn config_validation_catches_pressure_threshold_above_one() {
-    let mut config = full_config(None);
-    config.scaling.pressure_threshold = 1.5;
-    let err = config.validate().unwrap_err();
-    assert!(
-        err.to_string().contains("pressure_threshold"),
-        "expected pressure_threshold validation error, got: {err}"
-    );
-}
-
-#[test]
-fn config_validation_catches_pressure_threshold_negative() {
-    let mut config = full_config(None);
-    config.scaling.pressure_threshold = -0.1;
-    let err = config.validate().unwrap_err();
-    assert!(
-        err.to_string().contains("pressure_threshold"),
-        "expected pressure_threshold validation error, got: {err}"
-    );
-}
-
-#[test]
-fn config_validation_accepts_pressure_threshold_boundaries() {
-    let mut config = full_config(None);
-
-    config.scaling.pressure_threshold = 0.0;
-    config
-        .validate()
-        .expect("pressure_threshold=0.0 should be valid");
-
-    config.scaling.pressure_threshold = 1.0;
-    config
-        .validate()
-        .expect("pressure_threshold=1.0 should be valid");
-
-    config.scaling.pressure_threshold = 0.5;
-    config
-        .validate()
-        .expect("pressure_threshold=0.5 should be valid");
-}
-
 /// A zero poll re-reads the transform files in a tight loop, and zero expiry
 /// ticks zero every merged gauge in the tick that sets it.
 #[test]
@@ -1792,9 +1749,6 @@ fn config_with_all_fields_populated_validates() {
             level: "debug".into(),
             format: "text".into(),
         },
-        scaling: ScalingConfig {
-            pressure_threshold: 0.7,
-        },
         reload: ReloadConfig {
             enabled: true,
             poll_interval_secs: 15,
@@ -1826,9 +1780,6 @@ fn config_multiple_validation_errors_reports_first() {
             encoding: "avro".into(),     // Invalid
             compression: "bzip2".into(), // Invalid
             ..Default::default()
-        },
-        scaling: ScalingConfig {
-            pressure_threshold: 5.0, // Invalid
         },
         ..Default::default()
     };

@@ -21,13 +21,6 @@ description: |-
   - `logging.*` -- tracing subscriber configured at startup
   - `reload.poll_interval_secs` -- captured at reload loop start
   - `dlq.*` -- the bridge's dead-letter queue is spawned at startup
-
-  **Read by nothing in this process:**
-  - `scaling.pressure_threshold` -- no reader. The chart's KEDA ScaledObject
-    scales on CPU, plus any trigger a deployment adds, such as one on the
-    `scaling_pressure` gauge [`crate::metrics::pressure`] feeds. scalo's
-    runtime reads its own `scaling.enabled` and `scaling.memory_gate_threshold`
-    from the cascade, not this key.
 type: object
 properties:
   dfe_source:
@@ -155,7 +148,6 @@ properties:
       log_level: info
       version: "0.63.0"
       version_check: strict
-      version_source: preshipped
   metrics:
     description: Metrics endpoint. **Requires restart** (server binds at startup).
     $ref: "#/$defs/MetricsConfig"
@@ -170,11 +162,6 @@ properties:
     default:
       level: info
       format: auto
-  scaling:
-    description: KEDA scaling pressure. **Requires restart.**
-    $ref: "#/$defs/ScalingConfig"
-    default:
-      pressure_threshold: 0.8
   reload:
     description: >-
       Hot-reload configuration. **Requires restart** (poll interval captured at
@@ -1094,19 +1081,6 @@ $defs:
         description: "Version check mode: strict, warn, disabled."
         type: string
         default: strict
-      version_source:
-        description: |-
-          Where the Vector binary comes from. `preshipped` is the only value the
-          runtime can honour.
-
-          This process never acquires a binary: it runs [`binary`](Self::binary)
-          and nothing else, so `validate()` rejects any other value rather than
-          let the config claim a source it doesn't use.
-
-          To run a different Vector, point [`binary`](Self::binary) at it and set
-          [`version`](Self::version) to match.
-        type: string
-        default: preshipped
   MetricsConfig:
     description: Metrics endpoint configuration.
     type: object
@@ -1165,20 +1139,6 @@ $defs:
           so a pod ships structured logs and a developer reads them.
         type: string
         default: auto
-  ScalingConfig:
-    description: |-
-      KEDA scaling pressure configuration.
-
-      Present for parity with the `scaling:` block every DFE service accepts.
-      Nothing in this process reads it -- see the "read by nothing" note on
-      [`Config`].
-    type: object
-    properties:
-      pressure_threshold:
-        description: Scaling pressure threshold (0.0-1.0). Range-checked, not consumed.
-        type: number
-        format: double
-        default: 0.8
   ReloadConfig:
     description: Hot-reload configuration.
     type: object

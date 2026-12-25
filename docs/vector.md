@@ -65,7 +65,7 @@ Startup runs in this order: the config loads and validates, the runtime binds th
 
 Any exit Vector was not asked for is a crash, exit 0 included. `crashes_total` counts it, the lifecycle reads `Crashed`, and Vector is respawned after a backoff that starts at 1 s, doubles to 60 s, each wait spread by 20% either way, and resets once a run has lasted five minutes. There is no crash limit, and `restarts_total` counts each respawn. One Vector runs per pod, and replicas scale out.
 
-On SIGTERM or SIGINT the intake stops, Vector gets a SIGTERM and 55 s to exit before a SIGKILL, the bridge drains for up to 15 s, and the process exits 0. A failed bridge leg runs the same shutdown and exits non-zero.
+On SIGTERM or SIGINT the intake stops, Vector gets a SIGTERM and 55 s to exit before a SIGKILL, the bridge drains for up to 15 s, and the process exits 0. It exits non-zero after a longer drain, or where a bridge leg failed and started the shutdown.
 
 On a version mismatch `strict` and `warn` emit a security data-quality event, and no metric records it.
 
@@ -98,7 +98,7 @@ With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline
 
 On bus Vector holds the records, bounded by its `buffer` settings and the container's memory limit.
 
-`vector.data_dir` sits on the contract's `data` writable path, an emptyDir unless `writablePaths.data.persistence.enabled` gives it a claim, so a disk buffer outlives a Vector restart but not a pod. The supervisor logs `DISK BUFFER HAS NO DURABLE STORAGE` at startup when a disk buffer sits on ephemeral storage.
+`vector.data_dir` sits on the contract's `data` writable path, an emptyDir unless `writablePaths.data.persistence.enabled` gives it a claim, so a disk buffer outlives a Vector restart but not a pod. A disk buffer answers for a record before the record is written to the file, so a Vector killed in between loses it. A memory buffer, the default, answers only once the sink has delivered. The supervisor logs `DISK BUFFER HAS NO DURABLE STORAGE` at startup when a disk buffer sits on ephemeral storage.
 
 ## Key metrics
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` -- the consumer or the Push listener is established at startup\n- `sink.*` -- the producer or the Push client is established at startup\n- `bridge.*` -- the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` -- used in consumer group_id and metrics labels at startup\n- `vector.*` -- binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup\n\n**Read by nothing in this process:**\n- `scaling.pressure_threshold` -- no reader. The chart's KEDA ScaledObject\n  scales on CPU, plus any trigger a deployment adds, such as one on the\n  `scaling_pressure` gauge [`crate::metrics::pressure`] feeds. scalo's\n  runtime reads its own `scaling.enabled` and `scaling.memory_gate_threshold`\n  from the cascade, not this key.",
+  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` -- the consumer or the Push listener is established at startup\n- `sink.*` -- the producer or the Push client is established at startup\n- `bridge.*` -- the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` -- used in consumer group_id and metrics labels at startup\n- `vector.*` -- binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup",
   "type": "object",
   "properties": {
     "dfe_source": {
@@ -142,8 +142,7 @@
         "api_address": "127.0.0.1:8686",
         "log_level": "info",
         "version": "0.63.0",
-        "version_check": "strict",
-        "version_source": "preshipped"
+        "version_check": "strict"
       }
     },
     "metrics": {
@@ -162,13 +161,6 @@
       "default": {
         "level": "info",
         "format": "auto"
-      }
-    },
-    "scaling": {
-      "description": "KEDA scaling pressure. **Requires restart.**",
-      "$ref": "#/$defs/ScalingConfig",
-      "default": {
-        "pressure_threshold": 0.8
       }
     },
     "reload": {
@@ -1166,11 +1158,6 @@
           "description": "Version check mode: strict, warn, disabled.",
           "type": "string",
           "default": "strict"
-        },
-        "version_source": {
-          "description": "Where the Vector binary comes from. `preshipped` is the only value the\nruntime can honour.\n\nThis process never acquires a binary: it runs [`binary`](Self::binary)\nand nothing else, so `validate()` rejects any other value rather than\nlet the config claim a source it doesn't use.\n\nTo run a different Vector, point [`binary`](Self::binary) at it and set\n[`version`](Self::version) to match.",
-          "type": "string",
-          "default": "preshipped"
         }
       }
     },
@@ -1217,18 +1204,6 @@
           "description": "Log format (json, text, auto).\n\n`auto` -- the default -- is text on a terminal and JSON everywhere else,\nso a pod ships structured logs and a developer reads them.",
           "type": "string",
           "default": "auto"
-        }
-      }
-    },
-    "ScalingConfig": {
-      "description": "KEDA scaling pressure configuration.\n\nPresent for parity with the `scaling:` block every DFE service accepts.\nNothing in this process reads it -- see the \"read by nothing\" note on\n[`Config`].",
-      "type": "object",
-      "properties": {
-        "pressure_threshold": {
-          "description": "Scaling pressure threshold (0.0-1.0). Range-checked, not consumed.",
-          "type": "number",
-          "format": "double",
-          "default": 0.8
         }
       }
     },

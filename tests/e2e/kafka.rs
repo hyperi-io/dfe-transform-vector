@@ -1297,6 +1297,25 @@ impl FailingRun {
         let _ = producer.close().await;
     }
 
+    /// Wait until `topic` refuses a record with no key. A busy broker takes the
+    /// change some time after `kafka-configs.sh` returns.
+    async fn until_refused(&self, topic: &str) {
+        let mut config = self.fixture.config.clone();
+        config.group = format!("{}-probe", self.group);
+        config.topics = vec![topic.to_string()];
+        let producer = KafkaTransport::new(&config).await.expect("producer");
+        let deadline = Instant::now() + SETTLE;
+        while producer
+            .send(topic, bytes::Bytes::from_static(b"probe"))
+            .await
+            .is_ok()
+        {
+            assert!(Instant::now() < deadline, "{topic} still takes the record");
+            sleep(Duration::from_millis(10)).await;
+        }
+        let _ = producer.close().await;
+    }
+
     /// The offset the pipeline's group has committed on the source.
     async fn committed(&self) -> i64 {
         let deadline = Instant::now() + SETTLE;
@@ -1561,6 +1580,7 @@ async fn e2e_a_record_a_broker_refuses_for_good_is_counted_as_rejected() {
         };
         let topic = if on_dlq { &run.dlq } else { &run.sink };
         run.set_topic_config(topic, &["--add-config", "cleanup.policy=compact"]);
+        run.until_refused(topic).await;
         run.send(&[refused.to_string()]).await;
         // Filtered by the transform, so nothing but its offset moves.
         run.send(&[r#"{"drop":true}"#.to_string()]).await;
@@ -1846,7 +1866,10 @@ async fn e2e_scaling_pressure_rises_on_a_backlog_and_not_on_a_load_it_keeps_up_w
         "a pipeline never answered: {landed}"
     );
     assert_eq!(stuck_lag, BACKLOG, "nothing was delivered: {landed}");
-    assert!(busy_delivered > 0, "the load was committed: {landed}");
+    assert!(
+        busy_delivered > sent / 2,
+        "most of the load was committed: {landed}"
+    );
     assert!(
         highest[0] > 70.0,
         "the backlog is above the target: {landed}"

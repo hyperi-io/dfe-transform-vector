@@ -21,6 +21,7 @@ scalo::require_cpu_floor!();
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
@@ -55,7 +56,7 @@ const COMMIT: &str = match option_env!("GIT_COMMIT") {
 
 /// Longest the bridge may drain after Vector exits: scalo's retry window for a
 /// refused block after shutdown, with room for the last send.
-const BRIDGE_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+const BRIDGE_DRAIN_LIMIT: Duration = Duration::from_secs(15);
 use dfe_transform_vector::vector::lifecycle::State;
 use dfe_transform_vector::vector::{
     Lifecycle, RESTART_BACKOFF, run_lifecycle, write_openssl_floor,
@@ -302,7 +303,9 @@ async fn run_transform_service(
 
     if config.sink.transport.is_direct() && config.dlq.0.enabled {
         let data_dir = PathBuf::from(&config.vector.data_dir);
-        if let Err(e) = failed::keep_key(&data_dir) {
+        let key_dir = data_dir.clone();
+        let kept = tokio::task::spawn_blocking(move || failed::keep_key(&key_dir)).await;
+        if let Err(e) = kept.map_err(std::io::Error::other).flatten() {
             warn!(
                 error = %e,
                 data_dir = %data_dir.display(),
@@ -347,7 +350,12 @@ async fn run_transform_service(
 
     // A dead Vector subprocess or a stalled sink pins scaling_pressure to 0.
     // `runtime.scaling` is `None` when the scaling engine is disabled.
-    spawn_circuit_gate_task(&lifecycle, sink_stalled.clone(), runtime.scaling.clone());
+    spawn_circuit_gate_task(
+        metrics.clone(),
+        &lifecycle,
+        sink_stalled.clone(),
+        runtime.scaling.clone(),
+    );
     let pressure_feed = runtime
         .scaling
         .clone()
@@ -361,7 +369,7 @@ async fn run_transform_service(
         config.metrics.vector_metrics_address.clone(),
         scalo::metrics::MetricsConfig::default().update_interval,
         config.metrics.vector_metrics_expiry_ticks,
-        std::time::Duration::from_secs(config.metrics.sink_stall_secs),
+        Duration::from_secs(config.metrics.sink_stall_secs),
         sink_stalled,
         vector_pid.clone(),
         pressure_feed,
@@ -446,18 +454,7 @@ async fn run_transform_service(
     inbound_stop.cancel();
     outbound_stop.cancel();
     let bridged = match bridge_task {
-        Some(task) => match tokio::time::timeout(BRIDGE_DRAIN_LIMIT, task).await {
-            Ok(Ok(ended)) => ended.map_err(anyhow::Error::from),
-            Ok(Err(join)) => Err(anyhow::anyhow!("bridge task ended abnormally: {join}")),
-            Err(_) => {
-                error!(
-                    limit_secs = BRIDGE_DRAIN_LIMIT.as_secs(),
-                    "bridge did not finish draining; what it still holds is answered \
-                     unavailable and retried by its senders"
-                );
-                Err(anyhow::anyhow!("the bridge did not finish draining"))
-            }
-        },
+        Some(task) => drained(task, BRIDGE_DRAIN_LIMIT).await,
         None => Ok(()),
     };
     if let Some(dlq) = dlq
@@ -474,6 +471,29 @@ async fn run_transform_service(
     bridged?;
     info!("shutdown complete");
     Ok(())
+}
+
+/// Wait up to `limit` for the bridge to end.
+///
+/// # Errors
+///
+/// The bridge failed, or still held events at the limit.
+async fn drained(
+    task: tokio::task::JoinHandle<dfe_transform_vector::Result<()>>,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    match tokio::time::timeout(limit, task).await {
+        Ok(Ok(ended)) => ended.map_err(anyhow::Error::from),
+        Ok(Err(join)) => Err(anyhow::anyhow!("bridge task ended abnormally: {join}")),
+        Err(_) => {
+            error!(
+                limit_secs = limit.as_secs(),
+                "bridge did not finish draining; what it still holds is answered \
+                 unavailable and retried by its senders"
+            );
+            Err(anyhow::anyhow!("the bridge did not finish draining"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -560,5 +580,22 @@ mod tests {
             exception.names(scalo::tls::ExceptionAxis::Signatures),
             ["public_pki"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_ends_late_or_failed_exits_non_zero() {
+        let limit = Duration::from_millis(50);
+        let ended = |result| tokio::spawn(std::future::ready(result));
+        let stuck = tokio::spawn(std::future::pending::<dfe_transform_vector::Result<()>>());
+
+        assert!(drained(ended(Ok(())), limit).await.is_ok());
+        let failed = drained(
+            ended(Err(dfe_transform_vector::Error::Transport("leg".into()))),
+            limit,
+        )
+        .await;
+        assert!(failed.is_err_and(|e| e.to_string().contains("leg")));
+        let late = drained(stuck, limit).await;
+        assert!(late.is_err_and(|e| e.to_string().contains("did not finish draining")));
     }
 }

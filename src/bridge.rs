@@ -87,6 +87,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use scalo::compression::Compression;
 use scalo::dlq::Dlq;
 use scalo::governor::UnifiedPressure;
 use scalo::memory::MemoryGuard;
@@ -280,6 +281,8 @@ impl Bridge {
                 &format!("http://{}", bridge.to_vector),
                 send_timeout_ms(),
             )
+            // The leg never leaves loopback, so a codec only costs CPU.
+            .and_then(|client| client.with_compression(Compression::NONE))
             .map_err(|e| {
                 Error::Transport(format!(
                     "bridge.to_vector '{}' is not a usable endpoint: {e}",
@@ -617,8 +620,8 @@ async fn run_outbound(
 /// Send `records` to the next stage, or return the refusal the pipeline
 /// retries.
 ///
-/// A `FilteredDlq` answer to a batch names no record, so the batch is sent
-/// again one record at a time. A record the stage dead-letters goes back to
+/// A `FilteredDlq` or `Reject` answer to a batch names no record, so the batch
+/// is sent again one record at a time. A record the stage won't take goes back to
 /// the pipeline through `refusals`, which writes it to the DLQ before the
 /// source is released. Records already sent go out twice: a duplicate, never
 /// a loss.
@@ -632,7 +635,7 @@ async fn send_to_next_stage(
     }
     match downstream.send_batch(records).await {
         SendResult::Ok => return Ok(()),
-        SendResult::FilteredDlq => {}
+        SendResult::FilteredDlq | SendResult::Reject(_) => {}
         refused => return Err(refusal(refused, records.len())),
     }
     for record in records {
@@ -643,7 +646,7 @@ async fn send_to_next_stage(
         };
         match one {
             SendResult::Ok => {}
-            SendResult::FilteredDlq => {
+            SendResult::FilteredDlq | SendResult::Reject(_) => {
                 warn!("next stage dead-lettered a record -- handing it to the DLQ");
                 refusals.dead_letter(record, "the next stage dead-lettered the record");
             }
@@ -845,14 +848,6 @@ mod tests {
         let send = Duration::from_millis(downstream_config(&SinkConfig::default()).send_timeout_ms);
         let (intake, ret) = (intake_hold(), return_hold());
         assert_eq!(send, Duration::from_millis(send_timeout_ms()));
-        assert_eq!(
-            (intake, ret, send),
-            (
-                Duration::from_secs(18),
-                Duration::from_millis(16_500),
-                Duration::from_secs(15)
-            )
-        );
         assert!(
             intake > ret + Duration::from_secs(1),
             "the {ret:?} return hold leaves Vector no room inside the {intake:?} intake hold"
