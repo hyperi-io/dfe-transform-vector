@@ -248,22 +248,22 @@ The chart mounts the config and transform files, and an edit to either rolls the
 
 **Security.** Vector runs whatever a transform file declares, with read access to the Kafka credentials. So a transform file may declare `transforms` (never `lua`) and `enrichment_tables` alone, and a table must resolve inside `transforms.data_dir` and outside every credential path. A transform can't read a file, reach the network or inflate a record: no transform may set `file` or `files`, and `get_hostname` and the VRL network, file and decompression functions are rejected before Vector sees them.
 
-A failed validate is logged as the components and error codes alone, never the source Vector quotes. Credentials reach Vector as `SECRET[...]` file references, never as values in its config. Vector runs without the `DFE_TRANSFORM_VECTOR_*` variables, and VRL's `get_env_var` can read the rest of its environment.
+A failed validate is logged as the components and error codes alone, never the source Vector quotes. Credentials reach Vector as `SECRET[...]` file references. Vector runs without the `DFE_TRANSFORM_VECTOR_*` variables, and VRL's `get_env_var` can read the rest of its environment.
 
 **Reliability.** Delivery is at least once on both transports. A crashed Vector restarts on an exponential backoff capped at a minute, with no crash limit. A failed bridge leg stops the process, because its senders would otherwise retry forever against a live pod.
 
 ### Dead letters
 
-With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. So do, on direct, a record nested too deep for Vector to decode, one [too large for the pod's memory](direct-transport.md#scaling-and-failure) once parsed and a run Vector's source rejects for good. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
+With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason. On direct so does one that isn't JSON, one nested too deep for Vector to decode, one [too large for the pod's memory](direct-transport.md#scaling-and-failure) once parsed and a run Vector's source rejects for good. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
 
 A VRL `abort` is counted in `records_filtered_total`. These don't get there:
 
 - A record on bus that isn't JSON. Vector's source drops it and counts it on `vector_component_errors_total{component_id="dfe_source",error_code="decoder_deserialize"}`.
 - A record a sink rejects for a reason other than size, such as an unknown topic, a denied write or an invalid record. Vector can't reroute what a sink rejects, so it is dropped and its offset committed. Alarm on `pipeline_dead_letters_dropped_total{reason="rejected"}`.
 - A dead letter the DLQ topic rejects for good. Later offsets are committed past it, and it counts under `rejected` too.
-- A record the next stage's listener rejects on direct. scalo's gRPC client gives a rejection for good and one that can clear the same answer, so it is held and retried like any other.
+- A record the next stage's listener rejects on direct. scalo's gRPC client gives a rejection for good and one that can clear the same answer, so it is held and retried.
 - A record a `filter` or `route` condition errors on. Vector reads the condition as false.
-- A failure in a `remap` that sets `drop_on_error: false` or `reroute_dropped: false`, or whose `dropped` output your own transform reads. It does what you wrote.
+- A failure in a `remap` that sets `drop_on_error: false` or `reroute_dropped: false`, or whose `dropped` output your own transform reads.
 
 With `dlq.enabled: false` nothing is dead-lettered: an errored record is passed on unchanged, and one that isn't JSON is wrapped as a `message` on direct. A record the direct bridge can't deliver is dropped and counted in `pipeline_dead_letters_dropped_total`.
 
