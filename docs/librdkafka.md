@@ -133,7 +133,7 @@ Layer 2, and the record ceiling written when no layer sets it:
 
 ## Central config file
 
-The central file is `$DFE_CONFIG_DIR/shared/librdkafka.yaml`, read only when `DFE_CONFIG_DIR` is set. This app reads it if it is there and falls back to scalo's constants if it is not, and no other DFE app reads it. It is layer 1, so the service overrides still win over any key it sets.
+The central file is `$DFE_CONFIG_DIR/shared/librdkafka.yaml`, read only when `DFE_CONFIG_DIR` is set. This app reads it if it is there, falls back to scalo's constants if it is not, and fails to start if it can't read or parse it. No other DFE app reads it. It is layer 1, so the service overrides still win over any key it sets.
 
 The profiles load once, on first access, and are cached for the process lifetime, so a change to the file needs a restart: a hot reload keeps the cached profiles.
 

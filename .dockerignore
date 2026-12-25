@@ -23,8 +23,8 @@ docs/
 *.md
 !README.md
 
-.env
-.env.*
+**/.env
+**/.env.*
 *.log
 .tmp/
 

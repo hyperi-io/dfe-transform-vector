@@ -13,7 +13,7 @@
 #
 # Usage:
 #   ./scripts/fetch-vector.sh                    # the version this image ships
-#   VECTOR_VERSION=0.48.0 ./scripts/fetch-vector.sh  # override
+#   VECTOR_VERSION=0.48.0 VECTOR_SHA256=<sum> ./scripts/fetch-vector.sh  # override
 #
 # The binary is cached in .tmp/vector/<version>-<arch>-<os>/vector (gitignored).
 #
@@ -47,7 +47,6 @@ case "${OS}-${ARCH}" in
     linux-x86_64)                TRIPLE="x86_64-unknown-linux-gnu" ;;
     linux-aarch64|linux-arm64)   TRIPLE="aarch64-unknown-linux-gnu" ;;
     darwin-arm64|darwin-aarch64) TRIPLE="arm64-apple-darwin" ;;
-    darwin-x86_64)               TRIPLE="x86_64-apple-darwin" ;;
     *)
         echo "ERROR: no Vector build known for ${OS}/${ARCH}" >&2
         exit 1
@@ -62,16 +61,33 @@ esac
 # The single source is the const in src/deployment.rs, which also drives the
 # Dockerfile ARG and the runtime version check. Read rather than duplicated, so
 # there is one place to bump and Renovate has one annotation to act on.
-if [[ -z "${VECTOR_VERSION:-}" ]]; then
-    VERSION_SRC="${REPO_ROOT:-$(dirname "$0")/..}/src/deployment.rs"
-    VECTOR_VERSION=$(sed -n 's/^pub const VECTOR_VERSION: &str = "\(.*\)";$/\1/p' "${VERSION_SRC}")
+VERSION_SRC="${REPO_ROOT}/src/deployment.rs"
+PINNED_VERSION=$(sed -n 's/^pub const VECTOR_VERSION: &str = "\(.*\)";$/\1/p' "${VERSION_SRC}")
+VECTOR_VERSION="${VECTOR_VERSION:-${PINNED_VERSION}}"
 
-    if [[ -z "${VECTOR_VERSION}" ]]; then
-        echo "Could not read VECTOR_VERSION from ${VERSION_SRC}" >&2
-        echo "Set VECTOR_VERSION explicitly, or check the const's shape there." >&2
-        exit 1
-    fi
+if [[ -z "${VECTOR_VERSION}" ]]; then
+    echo "Could not read VECTOR_VERSION from ${VERSION_SRC}" >&2
+    echo "Set VECTOR_VERSION explicitly, or check the const's shape there." >&2
+    exit 1
 fi
+
+# Checksums from upstream's SHA256SUMS: the image's own for Linux, this one for macOS.
+DARWIN_ARM64_PIN="0.63.0 9ee68426941755b74c5033fdad27e87484d0c4da607c5f41b379660fa2e9db1f"
+
+image_pin() {
+    sed -n "/^const $1:/,/;/s/.*\"\([0-9a-f]\{64\}\)\".*/\1/p" "${VERSION_SRC}" | head -n 1
+}
+
+pinned_sha256() {
+    case "${TRIPLE}" in
+        arm64-apple-darwin)
+            [[ "${DARWIN_ARM64_PIN% *}" == "${VECTOR_VERSION}" ]] && echo "${DARWIN_ARM64_PIN#* }" ;;
+        x86_64-unknown-linux-gnu)
+            [[ "${PINNED_VERSION}" == "${VECTOR_VERSION}" ]] && image_pin VECTOR_SHA256_AMD64 ;;
+        aarch64-unknown-linux-gnu)
+            [[ "${PINNED_VERSION}" == "${VECTOR_VERSION}" ]] && image_pin VECTOR_SHA256_ARM64 ;;
+    esac
+}
 
 # Version-keyed, so a fetch for one version cannot disturb another.
 VERSION_DIR="${CACHE_DIR}/${VECTOR_VERSION}-${TRIPLE}"
@@ -121,7 +137,19 @@ URL="https://github.com/vectordotdev/vector/releases/download/v${VECTOR_VERSION}
 # members carry no `./` prefix -- so nothing was extracted and the failure
 # surfaced later as a chmod on a missing file. The Linux tarball does carry the
 # prefix, which is why this only broke off-CI.
-curl -fsSL "${URL}" | tar xz -C "${WORK_DIR}"
+EXPECTED="${VECTOR_SHA256:-$(pinned_sha256 || true)}"
+if [[ -z "${EXPECTED}" ]]; then
+    echo "ERROR: no checksum pinned for Vector ${VECTOR_VERSION} on ${TRIPLE}; set VECTOR_SHA256" >&2
+    exit 1
+fi
+curl -fsSL -o "${WORK_DIR}/${TARBALL}" "${URL}"
+# macOS has shasum and no sha256sum.
+if command -v sha256sum >/dev/null 2>&1; then
+    echo "${EXPECTED}  ${WORK_DIR}/${TARBALL}" | sha256sum -c - >&2
+else
+    echo "${EXPECTED}  ${WORK_DIR}/${TARBALL}" | shasum -a 256 -c - >&2
+fi
+tar xzf "${WORK_DIR}/${TARBALL}" -C "${WORK_DIR}"
 
 EXTRACTED_BIN="${WORK_DIR}/vector-${TRIPLE}/bin"
 if [[ ! -f "${EXTRACTED_BIN}/vector" ]]; then

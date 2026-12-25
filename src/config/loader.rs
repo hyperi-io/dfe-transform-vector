@@ -1158,6 +1158,8 @@ impl Config {
     /// Returns [`crate::Error::Validation`] naming the first field that is empty, out of range or inconsistent with the rest of the config.
     #[allow(clippy::too_many_lines, reason = "one flat sequence of field checks")]
     pub fn validate(&self) -> Result<()> {
+        super::kafka_defaults::check_central_file().map_err(crate::Error::Validation)?;
+
         // Pipeline
         if self.pipeline.name.is_empty() {
             return Err(crate::Error::Validation(
