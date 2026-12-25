@@ -60,29 +60,10 @@ fn load_profiles(path: &Path) -> Result<Option<CentralProfiles>, String> {
         ));
     }
 
-    let mut profiles = CentralProfiles::default();
-
-    if let Some(consumer) = raw.get("consumer").and_then(serde_json::Value::as_object) {
-        for (name, settings) in consumer {
-            if let Some(settings) = settings.as_object() {
-                let map = parse_profile_map(settings);
-                if !map.is_empty() {
-                    profiles.consumer.insert(name.clone(), map);
-                }
-            }
-        }
-    }
-
-    if let Some(producer) = raw.get("producer").and_then(serde_json::Value::as_object) {
-        for (name, settings) in producer {
-            if let Some(settings) = settings.as_object() {
-                let map = parse_profile_map(settings);
-                if !map.is_empty() {
-                    profiles.producer.insert(name.clone(), map);
-                }
-            }
-        }
-    }
+    let profiles = CentralProfiles {
+        consumer: profiles_under(&raw, "consumer").map_err(fail)?,
+        producer: profiles_under(&raw, "producer").map_err(fail)?,
+    };
 
     debug!(
         consumer_profiles = profiles.consumer.len(),
@@ -92,6 +73,34 @@ fn load_profiles(path: &Path) -> Result<Option<CentralProfiles>, String> {
     );
 
     Ok(Some(profiles))
+}
+
+/// The profiles that set something under `section`, which may be left out.
+fn profiles_under(
+    raw: &serde_json::Value,
+    section: &str,
+) -> Result<HashMap<String, HashMap<String, String>>, String> {
+    use serde_json::Value;
+
+    let named = match raw.get(section) {
+        None | Some(Value::Null) => return Ok(HashMap::new()),
+        Some(Value::Object(named)) => named,
+        Some(_) => return Err(format!("{section} is not a mapping of profiles")),
+    };
+    let mut profiles = HashMap::with_capacity(named.len());
+    for (name, settings) in named {
+        match settings {
+            Value::Null => {}
+            Value::Object(settings) => {
+                let map = parse_profile_map(settings);
+                if !map.is_empty() {
+                    profiles.insert(name.clone(), map);
+                }
+            }
+            _ => return Err(format!("{section}.{name} is not a mapping of settings")),
+        }
+    }
+    Ok(profiles)
 }
 
 /// Parse a YAML mapping of string key-value pairs into a HashMap.
@@ -283,9 +292,14 @@ mod tests {
         );
     }
 
+    /// Keep a `DFE_CONFIG_DIR` in the environment out of the fallback tests.
+    fn no_central_file() {
+        let _ = CENTRAL_PROFILES.set(Ok(None));
+    }
+
     #[test]
     fn fallback_consumer_production() {
-        // No DFE_CONFIG_DIR set -- should return scalo constants
+        no_central_file();
         let profile = consumer_profile("production");
         assert_eq!(
             profile["partition.assignment.strategy"],
@@ -300,6 +314,7 @@ mod tests {
     /// producer of the throughput sizing profile does, whatever name asks.
     #[test]
     fn fallback_producer_profile_takes_scalo_sizing() {
+        no_central_file();
         for name in ["production", "unknown"] {
             let profile = producer_profile(name);
             assert_eq!(profile["linger.ms"], "20", "{name}");
@@ -314,6 +329,7 @@ mod tests {
 
     #[test]
     fn unknown_profile_falls_back_to_production() {
+        no_central_file();
         let profile = consumer_profile("nonexistent");
         assert_eq!(
             profile["partition.assignment.strategy"],
@@ -323,6 +339,7 @@ mod tests {
 
     #[test]
     fn merge_layers_user_wins() {
+        no_central_file();
         let base = producer_profile("production");
         let service = &[("queue.buffering.max.kbytes", "262144")];
         let mut user = HashMap::new();

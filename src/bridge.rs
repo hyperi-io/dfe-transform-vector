@@ -103,6 +103,7 @@ use scalo::worker::{BatchEngine, EngineError};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::config::generate::DLQ_SERVICE;
 use crate::config::{Config, SinkConfig, SourceConfig, failed};
 use crate::{Error, Result};
 
@@ -169,6 +170,37 @@ pub struct BridgeRuntime {
     /// Where both legs send a record the hop after them would refuse for
     /// good. Without one such a record is dropped and counted.
     pub dlq: Option<Arc<Dlq>>,
+}
+
+/// Spawn the DLQ both legs write to.
+///
+/// It runs on its own token, so it outlives the bridge and takes the dead
+/// letters of what the legs drain at shutdown.
+///
+/// # Errors
+///
+/// The DLQ can't be spawned from `config`, or is on and can't open its files:
+/// the first dead letter would hold its push for ever.
+pub async fn dead_letter_queue(config: &Config) -> Result<Dlq> {
+    let dlq = Dlq::spawn(&config.dlq.0, DLQ_SERVICE, None, CancellationToken::new())
+        .map_err(|e| Error::Config(format!("dlq: {e}")))?;
+    if config.dlq.0.enabled {
+        let dir = config.dlq.0.file.path.join(DLQ_SERVICE);
+        let refuse =
+            |e: String| Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()));
+        // An empty write fails where no backend started. A file that will not
+        // open is a WARN to scalo, which tries again at the first dead letter.
+        dlq.write_confirmed(Vec::new())
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("dlq.ndjson"))
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+    }
+    Ok(dlq)
 }
 
 /// The half that carries records INTO Vector.

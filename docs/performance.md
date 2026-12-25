@@ -59,7 +59,7 @@ None yet.
 
 ## Workloads
 
-W1 is one inbound push of B = 100 records, cycled from 6 payloads: 4 JSON events, a plain text line and a JSON array (`benches/instr/fixtures/w1/events.ndjson`). Each arm takes it one stage further, in the order the bridge runs them. No bridge change touches the control arm.
+W1 is one inbound push of B = 100 records, cycled from 6 payloads: 4 JSON events, a plain text line and a JSON array (`benches/instr/fixtures/w1/events.ndjson`). Each arm takes it one stage further, in the order the bridge runs them. No arm measures what `dlq.enabled: true` adds. No bridge change touches the control arm.
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---:|---:|---|---:|---|---|---|---|---|---|

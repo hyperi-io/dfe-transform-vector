@@ -99,6 +99,13 @@ if [[ -x "${VECTOR_BIN}" ]]; then
     exit 0
 fi
 
+# Before the lock, so a version with no checksum fails every run at once.
+EXPECTED="${VECTOR_SHA256:-$(pinned_sha256 || true)}"
+if [[ -z "${EXPECTED}" ]]; then
+    echo "ERROR: no checksum pinned for Vector ${VECTOR_VERSION} on ${TRIPLE}; set VECTOR_SHA256" >&2
+    exit 1
+fi
+
 mkdir -p "${CACHE_DIR}"
 
 # mkdir is atomic on POSIX: exactly one concurrent run creates the lock and
@@ -106,9 +113,16 @@ mkdir -p "${CACHE_DIR}"
 if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
     echo "Another run is fetching Vector ${VECTOR_VERSION}; waiting..." >&2
     for _ in $(seq 1 300); do
+        # Read before the binary, which the other run publishes first.
+        held=false
+        [[ -d "${LOCK_DIR}" ]] && held=true
         if [[ -x "${VECTOR_BIN}" ]]; then
             echo "${VECTOR_BIN}"
             exit 0
+        fi
+        if [[ "${held}" == false ]]; then
+            echo "ERROR: the run fetching Vector ${VECTOR_VERSION} failed" >&2
+            exit 1
         fi
         sleep 1
     done
@@ -137,11 +151,6 @@ URL="https://github.com/vectordotdev/vector/releases/download/v${VECTOR_VERSION}
 # members carry no `./` prefix -- so nothing was extracted and the failure
 # surfaced later as a chmod on a missing file. The Linux tarball does carry the
 # prefix, which is why this only broke off-CI.
-EXPECTED="${VECTOR_SHA256:-$(pinned_sha256 || true)}"
-if [[ -z "${EXPECTED}" ]]; then
-    echo "ERROR: no checksum pinned for Vector ${VECTOR_VERSION} on ${TRIPLE}; set VECTOR_SHA256" >&2
-    exit 1
-fi
 curl -fsSL -o "${WORK_DIR}/${TARBALL}" "${URL}"
 # macOS has shasum and no sha256sum.
 if command -v sha256sum >/dev/null 2>&1; then

@@ -265,12 +265,26 @@ fn contract_uses_standard_mount_path() {
     );
 }
 
+/// The macOS checksum the fetch script pins is for the Vector this image ships.
+#[test]
+fn the_macos_checksum_is_for_the_shipped_vector() {
+    let script = include_str!("../../scripts/fetch-vector.sh");
+    let pin = script
+        .lines()
+        .find_map(|line| line.strip_prefix("DARWIN_ARM64_PIN=\""))
+        .expect("the script pins a macOS checksum");
+    assert_eq!(
+        pin.split(' ').next(),
+        Some(deployment::VECTOR_VERSION),
+        "move DARWIN_ARM64_PIN with VECTOR_VERSION"
+    );
+}
+
 /// The contract's default config, with the Kafka Secret mounted into the env
 /// vars the contract declares, must be a config the app accepts.
 ///
-/// The released chart renders `default_config` as its config, so it is only as
-/// good as this, and anything `validate()` rejects is a crash-loop before
-/// Vector starts.
+/// The released chart's config starts empty, so this is the shape a deployment
+/// copies, and anything `validate()` rejects is a crash-loop before Vector starts.
 #[test]
 fn the_contract_default_config_is_one_the_app_accepts() {
     use dfe_transform_vector::config::loader::Config;

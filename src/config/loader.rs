@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use scalo::SensitiveString;
 use scalo::cli::CommonArgs;
+use scalo::grippo::strmatch::StrMatcher;
 use scalo::kafka_config::{KafkaSource, ServiceRole};
 use scalo::tls::{CryptoProfile, TrustChoice};
 use scalo::transport::{AcknowledgementsConfig, KafkaConfig};
@@ -249,11 +250,11 @@ impl Default for DecodingConfig {
 /// - `dlq.*` -- the bridge's dead-letter queue is spawned at startup
 ///
 /// **Read by nothing in this process:**
-/// - `scaling.pressure_threshold` -- no reader. Scale-out is driven by the
-///   chart's KEDA ScaledObject (CPU, plus any trigger a deployment adds),
-///   gated by the subprocess circuit in [`crate::metrics::spawn_circuit_gate_task`].
-///   scalo's runtime reads its own `scaling.enabled` and
-///   `scaling.memory_gate_threshold` from the cascade, not this key.
+/// - `scaling.pressure_threshold` -- no reader. The chart's KEDA ScaledObject
+///   scales on CPU, plus any trigger a deployment adds, such as one on the
+///   `scaling_pressure` gauge [`crate::metrics::pressure`] feeds. scalo's
+///   runtime reads its own `scaling.enabled` and `scaling.memory_gate_threshold`
+///   from the cascade, not this key.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -296,8 +297,10 @@ pub struct Config {
 ///
 /// The direct transport's bridge writes through it, by default to NDJSON files
 /// under `/var/spool/scalo/dlq`, which the deployment contract declares
-/// writable. On the bus Vector writes dead letters to `sink.dlq_topic`, and
-/// only `enabled` and `max_payload_bytes` apply. With `enabled: false` a failed
+/// writable. Where they can't be written, a direct run doesn't start. On the
+/// bus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and
+/// `max_payload_bytes` apply. With `source.transport: direct` and a bus sink,
+/// what the intake rejects goes to the files. With `enabled: false` a failed
 /// record is not kept, and an oversize one is dropped and counted on
 /// `pipeline_dead_letters_dropped_total`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -418,6 +421,14 @@ fn validate_loopback_bind(field: &str, value: &str) -> Result<()> {
              pod only"
         ))),
     }
+}
+
+/// Whether a `source.topics` entry reads `topic`. librdkafka takes an entry
+/// that starts with `^` as a regex.
+fn subscribes(source: &str, topic: &str) -> bool {
+    source == topic
+        || (source.starts_with('^')
+            && StrMatcher::new(source).is_ok_and(|regex| regex.is_match_str(topic)))
 }
 
 /// Reject a topic name Kafka would not accept: 1 to 249 bytes of
@@ -561,9 +572,10 @@ pub struct SinkConfig {
     /// Output topic name. On the direct transport it is still the routing key
     /// the downstream stage picks its table by, so a source keeps its name.
     pub topic: String,
-    /// Topic a record over the producer's size ceiling is dead-lettered to on
-    /// the bus transport, as a DLQ envelope the loader reads. Unused on direct,
-    /// where the bridge's `dlq` holds it, and while `dlq.enabled` is false.
+    /// Topic the bus transport dead-letters to, as a DLQ envelope the loader
+    /// reads: a record a transform errors on, or one over the producer's size
+    /// ceiling. Unused on direct, where the bridge's `dlq` holds them, and while
+    /// `dlq.enabled` is false.
     pub dlq_topic: String,
     /// Event field path for Kafka partition key (e.g., ".org_id").
     pub key_field: String,
@@ -1278,6 +1290,19 @@ impl Config {
                     ));
                 }
                 validate_topic_name("sink.dlq_topic", &self.sink.dlq_topic)?;
+                // A dead letter read back fails again, inside a larger one.
+                if !direct_in
+                    && self
+                        .source
+                        .topics
+                        .iter()
+                        .any(|source| subscribes(source, &self.sink.dlq_topic))
+                {
+                    return Err(crate::Error::Validation(format!(
+                        "sink.dlq_topic is {}, which source.topics reads: name a topic of its own",
+                        self.sink.dlq_topic
+                    )));
+                }
             }
         }
         Self::validate_sasl("sink.sasl", &self.sink.sasl)?;

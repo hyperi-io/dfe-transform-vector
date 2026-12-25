@@ -211,7 +211,7 @@ vector:
     let metrics = Arc::new(WrapperMetrics::register(metrics_manager(), "reload-test"));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let loop_config_path = config_path.to_string_lossy().into_owned();
-    let watch = config_watch(&starting, Some(&loop_config_path));
+    let watch = config_watch(&starting, Some(&loop_config_path)).await;
     let task = tokio::spawn(run_reload_loop(
         starting,
         Some(loop_config_path),
@@ -333,7 +333,7 @@ fn hangup() {
 impl ReloadRig {
     /// Assemble `starting` as startup does, then run the reload loop over it
     /// against a stand-in Vector.
-    fn start(
+    async fn start(
         starting: dfe_transform_vector::config::Config,
         config_path: &std::path::Path,
         config_dir: std::path::PathBuf,
@@ -348,11 +348,12 @@ impl ReloadRig {
             stand_in.id(),
             Some(stand_in),
         )
+        .await
     }
 
     /// Run the reload loop over the assembled `config_dir`, signalling `pid`,
     /// with `config_path` as the file it re-reads.
-    fn run(
+    async fn run(
         starting: dfe_transform_vector::config::Config,
         config_path: &std::path::Path,
         config_dir: std::path::PathBuf,
@@ -374,7 +375,7 @@ impl ReloadRig {
         ));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let config_path = config_path.to_string_lossy().into_owned();
-        let watch = config_watch(&starting, Some(&config_path));
+        let watch = config_watch(&starting, Some(&config_path)).await;
         let task = tokio::spawn(run_reload_loop(
             starting,
             Some(config_path),
@@ -446,10 +447,8 @@ async fn a_transform_edit_alone_is_reassembled_and_applied() {
     .unwrap();
 
     let starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
-    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config"));
+    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
     assert!(assembled_parse(&rig.config_dir).contains(".before = true"));
-    // The loop takes its file snapshot when it first runs. The edit must come after.
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     std::fs::write(
         transforms_dir.join("01_parse.yaml"),
@@ -520,9 +519,7 @@ async fn a_main_config_edit_alone_is_picked_up_by_the_watcher() {
     point_at(&first);
 
     let starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
-    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
+    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
     point_at(&second);
     // An mtime one second on, so a filesystem with coarse timestamps still
     // shows the edit.
@@ -539,6 +536,12 @@ async fn a_main_config_edit_alone_is_picked_up_by_the_watcher() {
         assembled_parse(&config_dir).contains(".second = true")
     })
     .await;
+    // Written as the reload that moved the directory may still be confirming.
+    std::fs::write(second.join("01_parse.yaml"), remap_transform("third")).unwrap();
+    let followed = eventually(Duration::from_secs(10), || {
+        assembled_parse(&config_dir).contains(".third = true")
+    })
+    .await;
     rig.finish().await;
     server.abort();
 
@@ -546,6 +549,52 @@ async fn a_main_config_edit_alone_is_picked_up_by_the_watcher() {
         reassembled,
         "an edit to transforms.dir in the main config file was never reloaded"
     );
+    assert!(
+        followed,
+        "an edit in the directory the reload moved to was never reloaded"
+    );
+}
+
+/// With `reload.enabled: false` neither an edit nor a SIGHUP reloads anything,
+/// and the SIGHUP doesn't end the process.
+#[tokio::test]
+async fn a_disabled_reload_leaves_the_assembled_config_alone() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let transforms_dir = dir.path().join("transforms");
+    std::fs::create_dir_all(&transforms_dir).unwrap();
+    let transform = transforms_dir.join("01_parse.yaml");
+    std::fs::write(&transform, remap_transform("before")).unwrap();
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "pipeline:\n  name: \"no-reload\"\nsource:\n  brokers: [\"localhost:9092\"]\n  \
+             topics: [\"raw_input\"]\n  group_id: \"no-reload-group\"\nsink:\n  \
+             brokers: [\"localhost:9092\"]\n  topic: \"out\"\ntransforms:\n  dir: \"{}\"\n\
+             vector:\n  binary: \"{}\"\n  data_dir: \"{}\"\n  version_check: \"disabled\"\n\
+             reload:\n  enabled: false\n  poll_interval_secs: 1\n",
+            transforms_dir.display(),
+            write_always_ok_binary(dir.path()).display(),
+            dir.path().join("data").display(),
+        ),
+    )
+    .unwrap();
+
+    let starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
+    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
+    std::fs::write(&transform, remap_transform("after")).unwrap();
+    hangup();
+    let config_dir = rig.config_dir.clone();
+    let reloaded = eventually(Duration::from_secs(3), || {
+        assembled_parse(&config_dir).contains(".after = true")
+    })
+    .await;
+    rig.finish().await;
+
+    assert!(!reloaded, "a reload ran while reload.enabled was false");
+    assert!(assembled_parse(&config_dir).contains(".before = true"));
 }
 
 /// A reload that fails for a reason that clears -- here `vector validate`
@@ -600,9 +649,7 @@ async fn a_reload_that_failed_once_is_retried_without_another_edit() {
     .unwrap();
 
     let starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
-    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
+    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
     std::fs::write(
         transforms_dir.join("01_parse.yaml"),
         remap_transform("after"),
@@ -681,7 +728,7 @@ async fn a_slow_config_read_does_not_hold_the_runtime() {
         }
     });
 
-    let rig = ReloadRig::start(starting, &fifo, dir.path().join("vector-config"));
+    let rig = ReloadRig::start(starting, &fifo, dir.path().join("vector-config")).await;
     hangup();
 
     // While the reload waits on the FIFO, count heartbeats from another
@@ -754,7 +801,7 @@ async fn a_reload_vector_refuses_is_reported_and_the_running_config_put_back() {
     // Running the other directory, so the file's `transforms.dir` is the change.
     let mut starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
-    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config"));
+    let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
     hangup();
 
     let refused = eventually(Duration::from_secs(10), || reloads_counted("error") >= 1.0).await;
@@ -827,7 +874,7 @@ async fn a_change_is_validated_away_from_the_directory_vector_reads() {
 
     let mut starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
-    let rig = ReloadRig::start(starting, &config_path, config_dir.clone());
+    let rig = ReloadRig::start(starting, &config_path, config_dir.clone()).await;
     let validations_before = validation_failures_counted();
     hangup();
 
@@ -924,7 +971,7 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
                  to_vector: \"127.0.0.1:{to_vector}\"\n  from_vector: \"127.0.0.1:{from_vector}\"\n\
                  transforms:\n  dir: \"{}\"\nvector:\n  binary: \"{}\"\n  data_dir: \"{}\"\n  \
                  version_check: \"disabled\"\nmetrics:\n  vector_metrics_address: \"{exporter}\"\n\
-                 reload:\n  poll_interval_secs: 3600\n",
+                 reload:\n  poll_interval_secs: 1\n",
                 transforms.display(),
                 vector_bin.display(),
                 data_dir.display(),
@@ -971,12 +1018,14 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
         config_dir.clone(),
         vector.id().expect("Vector has a pid"),
         None,
-    );
+    )
+    .await;
 
-    // A change Vector can apply, swapped in under it.
+    // A change Vector can apply, swapped in under it. It moves the transform
+    // directory, so the next poll reloads once more.
     hangup();
     let applied = eventually(Duration::from_secs(30), || {
-        reloads_counted("success") >= 1.0
+        reloads_counted("success") >= 2.0
     })
     .await;
     let applied_in_place = assembled_parse(&config_dir).contains(".applied = true");
@@ -1000,7 +1049,7 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
         "the applied change is not in the directory Vector reads"
     );
     assert!(refused, "the refused change was not counted as failed");
-    assert_eq!(succeeded, 1.0, "a refused change was counted as a success");
+    assert_eq!(succeeded, 2.0, "a refused change was counted as a success");
     assert!(still_running, "a refused change must leave Vector running");
     let put_back = std::fs::read_dir(&config_dir).unwrap().flatten().all(|e| {
         !std::fs::read_to_string(e.path())

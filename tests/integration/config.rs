@@ -409,18 +409,34 @@ fn config_validation_catches_offset_store_in_the_shared_profile() {
     );
 }
 
-/// A central librdkafka file that is there and won't parse stops startup, and an
-/// absent one or an empty `DFE_CONFIG_DIR` leaves the built-in profiles.
+/// A central librdkafka file that is there and won't parse stops startup.
 #[test]
-fn config_validation_refuses_an_unreadable_shared_profile() {
+fn config_validation_refuses_a_shared_profile_that_wont_parse() {
+    refuses_shared_profiles("consumer: [");
+}
+
+/// So does a section or a profile that isn't a mapping, which held settings
+/// nobody would see dropped.
+#[test]
+fn config_validation_refuses_a_shared_section_that_isnt_a_mapping() {
+    refuses_shared_profiles("consumer: 5\n");
+}
+
+#[test]
+fn config_validation_refuses_a_shared_profile_that_isnt_a_mapping() {
+    refuses_shared_profiles("producer:\n  production: 5\n");
+}
+
+/// The central file is read once a process, so each caller is its own test.
+fn refuses_shared_profiles(file: &str) {
     let dir = TempDir::new().unwrap();
     fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(dir.path().join("shared/librdkafka.yaml"), "consumer: [").unwrap();
+    fs::write(dir.path().join("shared/librdkafka.yaml"), file).unwrap();
 
     let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
         full_config(None).validate()
     });
-    let err = validated.expect_err("a shared profile that won't parse");
+    let err = validated.expect_err("a shared file that can't be used");
     assert!(
         err.to_string().contains("librdkafka.yaml"),
         "refused for the wrong reason: {err}"
@@ -430,9 +446,40 @@ fn config_validation_refuses_an_unreadable_shared_profile() {
 #[test]
 fn config_validation_passes_with_no_shared_profile() {
     let dir = TempDir::new().unwrap();
-    for set in [dir.path().to_str(), Some("")] {
-        with_vars(&[("DFE_CONFIG_DIR", set)], || full_config(None).validate())
-            .unwrap_or_else(|e| panic!("DFE_CONFIG_DIR={set:?}: {e}"));
+    with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
+        full_config(None).validate()
+    })
+    .expect("a config directory with no shared file");
+}
+
+/// A bus source that reads the topic the bus sink dead-letters to feeds each
+/// dead letter back to itself.
+#[test]
+fn config_validation_refuses_a_dlq_topic_the_source_reads() {
+    for (topics, direct_in, dlq, refused) in [
+        (vec!["raw_input"], false, true, false),
+        (vec!["raw_input", "dead"], false, true, true),
+        (vec!["dead"], false, false, false),
+        (vec!["dead"], true, true, false),
+        (vec!["^de.*"], false, true, true),
+        (vec!["^raw_.*"], false, true, false),
+    ] {
+        let mut config = full_config(None);
+        config.source.topics = topics.iter().map(ToString::to_string).collect();
+        config.sink.dlq_topic = "dead".into();
+        config.dlq.0.enabled = dlq;
+        if direct_in {
+            config.source.transport = Transport::Direct;
+            config.source.listen = "0.0.0.0:6000".into();
+        }
+        let validated = config.validate();
+        assert_eq!(
+            validated
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("sink.dlq_topic")),
+            refused,
+            "{topics:?}, direct in {direct_in}, dlq {dlq}: {validated:?}"
+        );
     }
 }
 

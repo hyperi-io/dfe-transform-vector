@@ -197,8 +197,8 @@ logging:
 # NOTHING IN THIS APP READS `pressure_threshold`. It is accepted for parity
 # with the `scaling:` block every DFE service takes, and range-checked. scalo's
 # runtime reads its own `enabled` and `memory_gate_threshold` keys from this
-# block for the scaling_pressure gauge. Nothing feeds that gauge a reading here,
-# so it stays 0 and the memory gate never fires.
+# block for the scaling_pressure gauge, which reads what waits on the source,
+# the sink buffer and pod memory. docs/vector.md says how each counts.
 #
 # What scales this app is the chart's KEDA ScaledObject: CPU, plus any trigger
 # a deployment adds. The subprocess circuit pins scaling_pressure to 0 while

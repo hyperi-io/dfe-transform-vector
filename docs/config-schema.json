@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` -- the consumer or the Push listener is established at startup\n- `sink.*` -- the producer or the Push client is established at startup\n- `bridge.*` -- the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` -- used in consumer group_id and metrics labels at startup\n- `vector.*` -- binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup\n\n**Read by nothing in this process:**\n- `scaling.pressure_threshold` -- no reader. Scale-out is driven by the\n  chart's KEDA ScaledObject (CPU, plus any trigger a deployment adds),\n  gated by the subprocess circuit in [`crate::metrics::spawn_circuit_gate_task`].\n  scalo's runtime reads its own `scaling.enabled` and\n  `scaling.memory_gate_threshold` from the cascade, not this key.",
+  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` -- the consumer or the Push listener is established at startup\n- `sink.*` -- the producer or the Push client is established at startup\n- `bridge.*` -- the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` -- used in consumer group_id and metrics labels at startup\n- `vector.*` -- binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup\n\n**Read by nothing in this process:**\n- `scaling.pressure_threshold` -- no reader. The chart's KEDA ScaledObject\n  scales on CPU, plus any trigger a deployment adds, such as one on the\n  `scaling_pressure` gauge [`crate::metrics::pressure`] feeds. scalo's\n  runtime reads its own `scaling.enabled` and `scaling.memory_gate_threshold`\n  from the cascade, not this key.",
   "type": "object",
   "properties": {
     "dfe_source": {
@@ -818,7 +818,7 @@
           "default": ""
         },
         "dlq_topic": {
-          "description": "Topic a record over the producer's size ceiling is dead-lettered to on\nthe bus transport, as a DLQ envelope the loader reads. Unused on direct,\nwhere the bridge's `dlq` holds it, and while `dlq.enabled` is false.",
+          "description": "Topic the bus transport dead-letters to, as a DLQ envelope the loader\nreads: a record a transform errors on, or one over the producer's size\nceiling. Unused on direct, where the bridge's `dlq` holds them, and while\n`dlq.enabled` is false.",
           "type": "string",
           "default": "dfe_transform_dlq"
         },
@@ -1251,7 +1251,7 @@
       }
     },
     "DeadLetterConfig": {
-      "description": "The dead-letter queue: scalo's `DlqConfig` as written.\n\nThe direct transport's bridge writes through it, by default to NDJSON files\nunder `/var/spool/scalo/dlq`, which the deployment contract declares\nwritable. On the bus Vector writes dead letters to `sink.dlq_topic`, and\nonly `enabled` and `max_payload_bytes` apply. With `enabled: false` a failed\nrecord is not kept, and an oversize one is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
+      "description": "The dead-letter queue: scalo's `DlqConfig` as written.\n\nThe direct transport's bridge writes through it, by default to NDJSON files\nunder `/var/spool/scalo/dlq`, which the deployment contract declares\nwritable. Where they can't be written, a direct run doesn't start. On the\nbus Vector writes dead letters to `sink.dlq_topic`, and only `enabled` and\n`max_payload_bytes` apply. With `source.transport: direct` and a bus sink,\nwhat the intake rejects goes to the files. With `enabled: false` a failed\nrecord is not kept, and an oversize one is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig"
     },
     "DlqConfig": {

@@ -84,20 +84,25 @@ pub fn classify_change(old: &Config, new: &Config) -> ChangeKind {
 /// or SIGHUP. With `reload.enabled` false no file is watched, and SIGHUP is
 /// still taken so that it doesn't end the process.
 ///
+/// The files as they are now count as applied, so call it before they are
+/// assembled: an edit made during startup is then a change.
+///
 /// # Panics
 ///
 /// Outside a tokio runtime, or when no SIGHUP handler can be registered.
 #[must_use]
-pub fn config_watch(config: &Config, config_path: Option<&str>) -> ConfigWatch {
+pub async fn config_watch(config: &Config, config_path: Option<&str>) -> ConfigWatch {
     if !config.reload.enabled {
         return ConfigWatch::new(None, Duration::ZERO).with_sighup(true);
     }
     // Without `--config`, `Config::load` reads the working directory's `settings.yaml`.
     let main = PathBuf::from(config_path.unwrap_or("settings.yaml"));
     let poll = Duration::from_secs(config.reload.poll_interval_secs);
-    ConfigWatch::new(Some(main), poll)
+    let mut watch = ConfigWatch::new(Some(main), poll)
         .with_sources(transform_sources(&config.transforms))
-        .with_sighup(true)
+        .with_sighup(true);
+    watch.prime().await;
+    watch
 }
 
 /// The transform files `transforms` names.
@@ -468,7 +473,6 @@ pub async fn run_reload_loop(
         metrics,
         vector_pid,
     };
-    watch.prime().await;
 
     info!(
         enabled = current_config.reload.enabled,
@@ -499,8 +503,9 @@ pub async fn run_reload_loop(
             let moved = applied.transforms != current_config.transforms;
             current_config = applied;
             if moved {
+                // Not primed, so the move fires once more and an edit made
+                // while Vector was confirming this reload is picked up.
                 watch.set_sources(transform_sources(&current_config.transforms));
-                watch.prime().await;
             }
         }
         // An unapplied change stays pending, and the watch hands it out again.
@@ -629,8 +634,7 @@ mod tests {
     /// Whether the watcher `config` builds reports a change within `wait` of
     /// `edit`.
     async fn sees(config: &Config, main: &Path, edit: impl FnOnce(), wait: Duration) -> bool {
-        let mut watch = config_watch(config, main.to_str());
-        watch.prime().await;
+        let mut watch = config_watch(config, main.to_str()).await;
         edit();
         let trigger = tokio::time::timeout(wait, watch.next_trigger()).await;
         trigger.is_ok_and(|trigger| trigger == ConfigTrigger::FileChanged)

@@ -66,7 +66,7 @@ const WITHIN_CAP_OUTPUT: &str = "within_cap";
 const UNMATCHED_OUTPUT: &str = "_unmatched";
 
 /// `service` in a dead-letter entry, as scalo's DLQ names its producer.
-pub(super) const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
+pub(crate) const DLQ_SERVICE: &str = env!("CARGO_PKG_NAME");
 
 /// The common-header fields scalo's DLQ copies from the original event beside
 /// its payload.

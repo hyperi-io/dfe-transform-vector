@@ -32,6 +32,7 @@ use tracing::{debug, error, info, warn};
 use dfe_transform_vector::bridge::{self, BridgeRuntime};
 use dfe_transform_vector::config::Config;
 use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::failed;
 use dfe_transform_vector::config::loader::ENV_PREFIX;
 use dfe_transform_vector::config::reload::{config_watch, run_reload_loop};
 use dfe_transform_vector::config::validate::{
@@ -295,6 +296,22 @@ async fn run_transform_service(
         info!(vector_version = %version, "Vector binary version detected");
     }
 
+    // Built before the files are assembled, so an edit made from here on is a
+    // reload, and SIGHUP is taken from this point too.
+    let watch = config_watch(&config, common.config.as_deref()).await;
+
+    if config.sink.transport.is_direct() && config.dlq.0.enabled {
+        let data_dir = PathBuf::from(&config.vector.data_dir);
+        if let Err(e) = failed::keep_key(&data_dir) {
+            warn!(
+                error = %e,
+                data_dir = %data_dir.display(),
+                "cannot keep the dead-letter key in vector.data_dir: a failed record left in \
+                 a disk buffer is delivered as an ordinary one after a restart"
+            );
+        }
+    }
+
     // Assemble Vector config directory
     lifecycle.set(State::Validating);
     let config_dir = PathBuf::from(&config.vector.config_dir);
@@ -363,8 +380,6 @@ async fn run_transform_service(
             .emit();
     });
 
-    // Built here rather than in the task, so SIGHUP is taken from this point on.
-    let watch = config_watch(&config, common.config.as_deref());
     tokio::spawn(run_reload_loop(
         config.clone(),
         common.config.clone(),
@@ -381,18 +396,8 @@ async fn run_transform_service(
     // startup rather than surfacing once the pod is already Ready.
     let inbound_stop = runtime.shutdown.child_token();
     let outbound_stop = CancellationToken::new();
-    // On its own token, so it outlives the bridge and takes the dead letters
-    // of what the legs drain at shutdown.
     let dlq = if bridge::is_enabled(&config) {
-        Some(
-            scalo::dlq::Dlq::spawn(
-                &config.dlq.0,
-                "dfe-transform-vector",
-                None,
-                CancellationToken::new(),
-            )
-            .map_err(|e| anyhow::anyhow!("dlq: {e}"))?,
-        )
+        Some(bridge::dead_letter_queue(&config).await?)
     } else {
         None
     };
@@ -450,7 +455,7 @@ async fn run_transform_service(
                     "bridge did not finish draining; what it still holds is answered \
                      unavailable and retried by its senders"
                 );
-                Ok(())
+                Err(anyhow::anyhow!("the bridge did not finish draining"))
             }
         },
         None => Ok(()),

@@ -278,7 +278,8 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
 /// flags and config schema. The `vector.version` default in
 /// [`crate::config::loader::VectorConfig`] and the contract's own
 /// `default_config` both read this constant, so a deployment's expected
-/// version cannot drift from the shipped binary.
+/// version cannot drift from the shipped binary. The two digests below and
+/// `DARWIN_ARM64_PIN` in `scripts/fetch-vector.sh` move with it.
 // renovate: datasource=github-releases depName=vectordotdev/vector
 pub const VECTOR_VERSION: &str = "0.63.0";
 

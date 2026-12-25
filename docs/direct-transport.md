@@ -112,7 +112,7 @@ flowchart TB
 4. The return listener pushes the records to `sink.endpoint`, or sends one over the next stage's size ceiling to the DLQ.
 5. The intake answers its sender once the next hop has the records.
 
-With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One a transform errors on comes back from Vector's sink wrapped under a key the supervisor makes at start, so no sender can write one, and the return listener sends it to the DLQ.
+With `dlq.enabled`, a record that isn't JSON goes to the DLQ at the intake. One a transform errors on comes back from Vector's sink wrapped under a random key, so no sender can write one, and the return listener sends it to the DLQ. The key is kept in `vector.data_dir`, so a failed record left in a disk buffer is still known after a restart. With a bus sink the intake's rejects go to the files and a transform's failures to `sink.dlq_topic`.
 
 ## Interfaces
 

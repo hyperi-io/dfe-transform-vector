@@ -254,7 +254,7 @@ A failed validate is logged as the components and error codes alone, never the s
 
 ### Dead letters
 
-With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. So do, on direct, a record nested too deep for Vector to decode, a run Vector's source rejects for good and a record the next stage dead-letters.
+With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. So do, on direct, a record nested too deep for Vector to decode, a run Vector's source rejects for good and a record the next stage dead-letters. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
 
 A VRL `abort` is counted in `records_filtered_total`. These don't get there:
 

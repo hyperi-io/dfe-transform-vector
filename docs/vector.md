@@ -94,7 +94,7 @@ With `source.acknowledgements.enabled`, the default, delivery is at-least-once o
 
 A record that fails a transform, is over the next stage's message-size ceiling, or on direct isn't JSON, is a dead letter ([what doesn't become one](architecture.md#dead-letters)). On direct it goes to scalo's file DLQ, NDJSON under `/var/spool/scalo/dlq` on the contract's `dlq` writable path. So do a record nested too deep for Vector to decode, a run Vector's source rejects for good and a record the next stage dead-letters. On bus it goes to `sink.dlq_topic` (see [Config engine](internals.md#interfaces)), counted in `vector_component_sent_events_total{component_id="dfe_dlq_sink"}` and in no drop counter.
 
-With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, and the other three direct cases above under `reason="rejected"`. A record a Vector sink or a broker rejects for good is dropped and counted under `rejected` whatever `dlq` says. When no enabled DLQ backend can start, such as a file DLQ with no writable directory off the image, a direct run logs `DLQ enabled but no backend started` and leaves dead letters unacknowledged at their source. Point `dlq.file.path` at a directory you can write.
+With `dlq.enabled: false` an oversize record is dropped and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, and the other three direct cases above under `reason="rejected"`. A record a Vector sink or a broker rejects for good is dropped and counted under `rejected` whatever `dlq` says. A direct run that can't write its file DLQ doesn't start. Point `dlq.file.path` at a directory you can write.
 
 On bus Vector holds the records, bounded by its `buffer` settings and the container's memory limit.
 
@@ -125,7 +125,7 @@ Each supervisor metric reads one Vector counter on the components named. `receiv
 | Dead letters on the DLQ topic | sent | `dfe_dlq_sink` |
 
 - `records_processed_total` and `records_delivered_total` subtract the failed records direct carries back, the `received` count on `dfe_failed_return`.
-- `records_filtered_total` is the VRL aborts.
+- `records_filtered_total` is the VRL aborts. With `dlq.enabled: false` or a transform that sets `drop_on_error: false` Vector counts them on the transform's own `component_id` instead.
 - The two `pipeline_dead_letters_dropped_total` series grow by what their counter grows.
 - Dead letters on the DLQ topic have no supervisor counter of their own. The Vector series is merged with the other `vector_*` series.
 
