@@ -1104,17 +1104,15 @@ impl Config {
         }
         Self::validate_sasl("source.sasl", &self.source.sasl)?;
         Self::validate_tls("source.tls", &self.source.tls)?;
-        Self::validate_librdkafka_options(
-            "source",
-            &self.source.librdkafka_options,
-            &super::generate::derived_source_options(&self.source),
-        )?;
+        let derived = super::generate::derived_source_options(&self.source);
+        Self::validate_librdkafka_options("source", &self.source.librdkafka_options, &derived)?;
         if !direct_in {
+            let layers = super::generate::source_librdkafka_layers(&self.source);
             let mut client = super::generate::kafka_client_config(
                 &self.source.brokers,
                 &self.source.sasl,
                 &self.source.tls,
-                &self.source.librdkafka_options,
+                &Self::validate_layers("source", layers, &derived)?,
             );
             client.allow_insecure_transport = self.source.allow_insecure_transport;
             Self::validate_kafka_floor("source", &client)?;
@@ -1208,17 +1206,15 @@ impl Config {
         Self::validate_sasl("sink.sasl", &self.sink.sasl)?;
         Self::validate_tls("sink.tls", &self.sink.tls)?;
         Self::validate_buffer(&self.sink.buffer)?;
-        Self::validate_librdkafka_options(
-            "sink",
-            &self.sink.librdkafka_options,
-            &super::generate::derived_sink_options(&self.sink),
-        )?;
+        let derived = super::generate::derived_sink_options(&self.sink);
+        Self::validate_librdkafka_options("sink", &self.sink.librdkafka_options, &derived)?;
         if !direct_out {
+            let layers = super::generate::sink_librdkafka_layers(&self.sink);
             let mut client = super::generate::kafka_client_config(
                 &self.sink.brokers,
                 &self.sink.sasl,
                 &self.sink.tls,
-                &self.sink.librdkafka_options,
+                &Self::validate_layers("sink", layers, &derived)?,
             );
             client.allow_insecure_transport = self.sink.allow_insecure_transport;
             Self::validate_kafka_floor("sink", &client)?;
@@ -1324,6 +1320,40 @@ impl Config {
         options: &BTreeMap<String, String>,
         derived: &[(&str, &str)],
     ) -> Result<()> {
+        Self::refuse_credentials(side, &format!("{side}.librdkafka_options"), options)?;
+        for (key, owner) in derived {
+            if options.contains_key(*key) {
+                return Err(crate::Error::Validation(format!(
+                    "{side}.librdkafka_options sets '{key}', which is derived from \
+                     {owner} and overwritten when the Vector config is generated. \
+                     Set it through {owner}, or remove the librdkafka_options entry."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The options of `layers` that reach Vector as set: all but the `derived`
+    /// ones, which the generator overwrites.
+    ///
+    /// `librdkafka_options` is checked before this, so a credential still in
+    /// the layers is the shared profile's.
+    fn validate_layers(
+        side: &str,
+        mut layers: BTreeMap<String, String>,
+        derived: &[(&str, &str)],
+    ) -> Result<BTreeMap<String, String>> {
+        layers.retain(|key, _| !derived.iter().any(|(owned, _)| owned == key));
+        Self::refuse_credentials(side, "the shared librdkafka profile", &layers)?;
+        Ok(layers)
+    }
+
+    /// Refuse a credential among `options`, naming where they are set as `from`.
+    fn refuse_credentials(
+        side: &str,
+        from: &str,
+        options: &BTreeMap<String, String>,
+    ) -> Result<()> {
         for key in options.keys() {
             let lower = key.to_ascii_lowercase();
             if lower.contains("password")
@@ -1332,18 +1362,9 @@ impl Config {
                 || lower == "sasl.oauthbearer.config"
             {
                 return Err(crate::Error::Validation(format!(
-                    "{side}.librdkafka_options sets '{key}', which carries a credential in plain \
+                    "{from} sets '{key}', which carries a credential in plain \
                      text. Set the SASL credential in {side}.sasl, which reaches Vector as a \
                      secret reference, and keep key material in a file the tls block names."
-                )));
-            }
-        }
-        for (key, owner) in derived {
-            if options.contains_key(*key) {
-                return Err(crate::Error::Validation(format!(
-                    "{side}.librdkafka_options sets '{key}', which is derived from \
-                     {owner} and overwritten when the Vector config is generated. \
-                     Set it through {owner}, or remove the librdkafka_options entry."
                 )));
             }
         }
@@ -1359,7 +1380,8 @@ impl Config {
         super::generate::kafka_floor(client).map_err(|e| {
             crate::Error::Validation(format!(
                 "{side} Kafka client refused ({side}.sasl and {side}.tls set its \
-                 security_protocol and sasl_mechanism): {e}"
+                 security_protocol and sasl_mechanism, and {side}.librdkafka_options and the \
+                 shared librdkafka profile its librdkafka_overrides): {e}"
             ))
         })
     }

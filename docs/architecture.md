@@ -224,7 +224,7 @@ What the stage talks to, and what can stand in for it:
 | dfe-engine | Writing a deployment per source config | - |
 
 - Kafka is whatever broker `source.brokers` and `sink.brokers` reach. The direct transport needs none.
-- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON or nest too deep for Vector, runs Vector rejects for good and the next stage's dead letters.
+- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON, nest too deep for Vector or are too large for the pod's memory once parsed, and runs Vector rejects for good.
 - dfe-infra's `apps.yaml` declares the app, so dfe-engine has no code for it.
 
 ## Deployment variants
@@ -254,13 +254,14 @@ A failed validate is logged as the components and error codes alone, never the s
 
 ### Dead letters
 
-With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. So do, on direct, a record nested too deep for Vector to decode, a run Vector's source rejects for good and a record the next stage dead-letters. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
+With `dlq.enabled`, the default, a record a `remap` errors on reaches the DLQ with its reason, and so does one that isn't JSON on direct. So do, on direct, a record nested too deep for Vector to decode, one [too large for the pod's memory](direct-transport.md#scaling-and-failure) once parsed and a run Vector's source rejects for good. A `remap` that sets `drop_on_error` or `reroute_dropped` to false keeps its own choice.
 
 A VRL `abort` is counted in `records_filtered_total`. These don't get there:
 
 - A record on bus that isn't JSON. Vector's source drops it and counts it on `vector_component_errors_total{component_id="dfe_source",error_code="decoder_deserialize"}`.
 - A record a sink rejects for a reason other than size, such as an unknown topic, a denied write or an invalid record. Vector can't reroute what a sink rejects, so it is dropped and its offset committed. Alarm on `pipeline_dead_letters_dropped_total{reason="rejected"}`.
 - A dead letter the DLQ topic rejects for good. Later offsets are committed past it, and it counts under `rejected` too.
+- A record the next stage's listener rejects on direct. scalo's gRPC client gives a rejection for good and one that can clear the same answer, so it is held and retried like any other.
 - A record a `filter` or `route` condition errors on. Vector reads the condition as false.
 - A failure in a `remap` that sets `drop_on_error: false` or `reroute_dropped: false`, or whose `dropped` output your own transform reads. It does what you wrote.
 

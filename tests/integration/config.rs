@@ -14,6 +14,9 @@
 use std::fs;
 
 use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::generate::{
+    SINK_LABEL, SOURCE_LABEL, generate_sink_yaml, generate_source_yaml,
+};
 use dfe_transform_vector::config::loader::*;
 use scalo::SensitiveString;
 use tempfile::TempDir;
@@ -390,13 +393,7 @@ fn config_validation_catches_offset_store_handed_back_to_librdkafka() {
 /// consumer options as much as `source.librdkafka_options` is.
 #[test]
 fn config_validation_catches_offset_store_in_the_shared_profile() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(
-        dir.path().join("shared/librdkafka.yaml"),
-        "consumer:\n  production:\n    enable.auto.offset.store: true\n",
-    )
-    .unwrap();
+    let dir = shared_profiles("consumer:\n  production:\n    enable.auto.offset.store: true\n");
 
     let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
         full_config(None).validate()
@@ -428,9 +425,7 @@ fn config_validation_refuses_a_shared_profile_that_isnt_a_mapping() {
 
 /// The central file is read once a process, so each caller is its own test.
 fn refuses_shared_profiles(file: &str) {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(dir.path().join("shared/librdkafka.yaml"), file).unwrap();
+    let dir = shared_profiles(file);
 
     let validated = with_vars(&[("DFE_CONFIG_DIR", dir.path().to_str())], || {
         full_config(None).validate()
@@ -440,6 +435,103 @@ fn refuses_shared_profiles(file: &str) {
         err.to_string().contains("librdkafka.yaml"),
         "refused for the wrong reason: {err}"
     );
+}
+
+/// A config directory holding `file` as its shared librdkafka profiles.
+fn shared_profiles(file: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("shared")).unwrap();
+    fs::write(dir.path().join("shared/librdkafka.yaml"), file).unwrap();
+    dir
+}
+
+/// Validate `config` over the shared profiles in `dir`, in the environment
+/// `app_env` names. The shared file is read once a process, so a test has one.
+fn validate_over(dir: &TempDir, config: &Config, app_env: &str) -> Result<(), String> {
+    let vars = [
+        ("DFE_CONFIG_DIR", dir.path().to_str()),
+        ("APP_ENV", Some(app_env)),
+        ("ENVIRONMENT", None),
+        ("ENV", None),
+    ];
+    with_vars(&vars, || config.validate()).map_err(|e| e.to_string())
+}
+
+/// `config` with a source that reads no Kafka, so its sink alone is judged.
+fn sink_alone(mut config: Config) -> Config {
+    config.source.transport = Transport::Direct;
+    config.source.listen = "127.0.0.1:6000".into();
+    config
+}
+
+/// The shared profile reaches Vector as text, as `librdkafka_options` does.
+#[test]
+fn config_validation_refuses_a_credential_in_the_shared_profile() {
+    let dir = shared_profiles(
+        "consumer:\n  production:\n    sasl.password: placeholder\n\
+         producer:\n  production:\n    ssl.key.pem: placeholder\n",
+    );
+    for (config, key) in [
+        (full_config(None), "sasl.password"),
+        (sink_alone(full_config(None)), "ssl.key.pem"),
+    ] {
+        let err = validate_over(&dir, &config, "development").expect_err(key);
+        assert!(err.contains(key) && err.contains("shared"), "{err}");
+        assert!(!err.contains("placeholder"), "{err}");
+    }
+}
+
+/// The shared profile is held to the same security floor as
+/// `librdkafka_options`.
+#[test]
+fn config_validation_holds_the_shared_profile_to_the_kafka_floor() {
+    let dir = shared_profiles(
+        "consumer:\n  production:\n    enable.ssl.certificate.verification: false\n\
+         producer:\n  production:\n    ssl.endpoint.identification.algorithm: none\n",
+    );
+    for (config, key) in [
+        (full_config(None), "enable.ssl.certificate.verification"),
+        (
+            sink_alone(full_config(None)),
+            "ssl.endpoint.identification.algorithm",
+        ),
+    ] {
+        validate_over(&dir, &config, "development").expect("allowed in development");
+        let err = validate_over(&dir, &config, "production").expect_err(key);
+        assert!(err.contains(key), "{err}");
+    }
+}
+
+/// The big dials own these keys, so what the shared profile sets them to is
+/// overwritten, and refuses nothing.
+#[test]
+fn a_shared_profile_loses_to_the_dials_that_own_its_keys() {
+    let owned = "    security.protocol: plaintext\n    sasl.mechanisms: PLAIN\n    \
+                 ssl.cipher.suites: NONE\n";
+    let dir = shared_profiles(&format!(
+        "consumer:\n  production:\n{owned}producer:\n  production:\n{owned}    \
+         compression.type: lz4\n"
+    ));
+    let config = full_config(None);
+    validate_over(&dir, &config, "production").expect("every key is overwritten");
+
+    let source = generate_source_yaml(&config.source, &config.bridge);
+    let sink = generate_sink_yaml(
+        &config.sink,
+        &config.bridge,
+        &["last".into()],
+        true,
+        &config.dlq.0,
+    );
+    for component in [&source["sources"][SOURCE_LABEL], &sink["sinks"][SINK_LABEL]] {
+        let options = &component["librdkafka_options"];
+        assert_eq!(options["security.protocol"], "SASL_SSL", "{options}");
+        assert_eq!(options["sasl.mechanism"], "SCRAM-SHA-512", "{options}");
+        assert_ne!(options["ssl.cipher.suites"], "NONE", "{options}");
+        for gone in ["sasl.mechanisms", "compression.type"] {
+            assert!(options.get(gone).is_none(), "{gone}: {options}");
+        }
+    }
 }
 
 #[test]

@@ -179,6 +179,12 @@ pub fn contract() -> DeploymentContract {
         writable_paths: vec![
             WritablePath::new("data", "/var/lib/vector"),
             WritablePath::new("run", "/var/run/vector"),
+            // Senders decide how much the bridge's file DLQ writes, so it has a limit.
+            WritablePath::new(
+                "dlq",
+                scalo::dlq::FileDlqConfig::default().path.to_string_lossy(),
+            )
+            .size_limit("1Gi"),
         ],
         termination_grace_seconds: 90,
         // No rdkafka client runs here, and the supervisor writes the Vector child's floor itself.
@@ -195,8 +201,6 @@ pub fn contract() -> DeploymentContract {
         },
         ..DeploymentContract::default()
     }
-    // The bridge's file DLQ writes under the read-only root too.
-    .with_dlq(&crate::config::Config::default().dlq.0)
 }
 
 /// The Kafka Secret the chart mounts into each endpoint's SASL env vars.
@@ -508,7 +512,8 @@ mod tests {
 
     /// The bridge's file DLQ writes under a read-only root filesystem, so its
     /// directory needs an ungated writable path, or the DLQ starts with no
-    /// backend and holds every block that has a dead letter.
+    /// backend and holds every block that has a dead letter. The senders decide
+    /// how much lands there, so the path has a size limit.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
         let c = contract();
@@ -517,8 +522,8 @@ mod tests {
         assert!(
             c.writable_paths
                 .iter()
-                .any(|w| w.when.is_none() && dir.starts_with(&w.path)),
-            "no writable path covers {}: {:?}",
+                .any(|w| w.when.is_none() && dir.starts_with(&w.path) && !w.size_limit.is_empty()),
+            "no bounded writable path covers {}: {:?}",
             dir.display(),
             c.writable_paths
         );

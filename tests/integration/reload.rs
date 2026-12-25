@@ -344,6 +344,7 @@ impl ReloadRig {
         Self::run(
             starting,
             config_path,
+            config_path,
             config_dir,
             stand_in.id(),
             Some(stand_in),
@@ -352,9 +353,11 @@ impl ReloadRig {
     }
 
     /// Run the reload loop over the assembled `config_dir`, signalling `pid`,
-    /// with `config_path` as the file it re-reads.
+    /// with `config_path` as the file it re-reads. A `watched` file that
+    /// doesn't read as `starting` is a change from the outset.
     async fn run(
         starting: dfe_transform_vector::config::Config,
+        watched: &std::path::Path,
         config_path: &std::path::Path,
         config_dir: std::path::PathBuf,
         pid: u32,
@@ -375,7 +378,7 @@ impl ReloadRig {
         ));
         let shutdown = tokio_util::sync::CancellationToken::new();
         let config_path = config_path.to_string_lossy().into_owned();
-        let watch = config_watch(&starting, Some(&config_path)).await;
+        let watch = config_watch(&starting, watched.to_str()).await;
         let task = tokio::spawn(run_reload_loop(
             starting,
             Some(config_path),
@@ -728,7 +731,12 @@ async fn a_slow_config_read_does_not_hold_the_runtime() {
         }
     });
 
-    let rig = ReloadRig::start(starting, &fifo, dir.path().join("vector-config")).await;
+    // The watch reads its file once, so it gets the plain one.
+    let config_dir = dir.path().join("vector-config");
+    dfe_transform_vector::config::assembler::assemble(&starting, &config_dir).unwrap();
+    let stand_in = vector_stand_in();
+    let pid = stand_in.id();
+    let rig = ReloadRig::run(starting, &plain, &fifo, config_dir, pid, Some(stand_in)).await;
     hangup();
 
     // While the reload waits on the FIFO, count heartbeats from another
@@ -802,7 +810,6 @@ async fn a_reload_vector_refuses_is_reported_and_the_running_config_put_back() {
     let mut starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
     let rig = ReloadRig::start(starting, &config_path, dir.path().join("vector-config")).await;
-    hangup();
 
     let refused = eventually(Duration::from_secs(10), || reloads_counted("error") >= 1.0).await;
     let config_dir = rig.config_dir.clone();
@@ -874,9 +881,8 @@ async fn a_change_is_validated_away_from_the_directory_vector_reads() {
 
     let mut starting = load_config(Some(config_path.to_str().unwrap())).unwrap();
     starting.transforms.dir = Some(running_dir.to_string_lossy().into_owned());
-    let rig = ReloadRig::start(starting, &config_path, config_dir.clone()).await;
     let validations_before = validation_failures_counted();
-    hangup();
+    let rig = ReloadRig::start(starting, &config_path, config_dir.clone()).await;
 
     let refused = eventually(Duration::from_secs(10), || {
         validation_failures_counted() > validations_before
@@ -1012,8 +1018,11 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
         panic!("Vector's exporter never answered on {exporter}");
     }
 
+    // The file names a change Vector can apply. It moves the transform
+    // directory, so the next poll reloads once more.
     let rig = ReloadRig::run(
         starting,
+        &config_path,
         &config_path,
         config_dir.clone(),
         vector.id().expect("Vector has a pid"),
@@ -1021,9 +1030,6 @@ async fn a_real_vector_applies_a_swapped_in_change_and_keeps_it_past_a_refused_o
     )
     .await;
 
-    // A change Vector can apply, swapped in under it. It moves the transform
-    // directory, so the next poll reloads once more.
-    hangup();
     let applied = eventually(Duration::from_secs(30), || {
         reloads_counted("success") >= 2.0
     })

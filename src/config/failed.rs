@@ -58,6 +58,9 @@ const RETURNED_KEY_FILE: &str = "dead-letter-key";
 /// the whole value it failed on.
 const REASON_MAX_CHARS: usize = 1024;
 
+/// The longest topic name Kafka takes.
+const TOPIC_MAX_CHARS: usize = 249;
+
 /// The most bytes of a failed record the direct transport carries back, half a
 /// sink batch so its base64 stays under what the bridge's listener takes.
 const RETURNED_MAX_BYTES: u64 = DIRECT_BATCH_MAX_BYTES / 2;
@@ -214,12 +217,16 @@ fn reroute_remaps(transforms: &mut [LoadedTransform], wiring: &WiringResult) -> 
 fn failure_vrl(config: &Config) -> String {
     let unknown = vrl_string(&config.sink.topic);
     let destination = match config.source.topics.as_slice() {
-        _ if config.source.transport.is_direct() => unknown,
-        [only] => vrl_string(only),
-        _ => format!("to_string(.topic) ?? {unknown}"),
+        _ if config.source.transport.is_direct() => format!("destination = {unknown}"),
+        [only] => format!("destination = {}", vrl_string(only)),
+        // A transform can have replaced the topic Vector's source wrote.
+        _ => format!(
+            "destination = truncate(to_string(.topic) ?? \"\", limit: {TOPIC_MAX_CHARS})\n\
+             if destination == \"\" {{ destination = {unknown} }}"
+        ),
     };
     format!(
-        r#"destination = {destination}
+        r#"{destination}
 reason = "VRL runtime error: " + (to_string(.metadata.dropped.message) ?? "the transform failed")
 reason = truncate(reason, limit: {REASON_MAX_CHARS}, suffix: "...")
 del(.metadata.dropped)

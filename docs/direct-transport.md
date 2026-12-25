@@ -144,7 +144,9 @@ Both listeners are built armed, so a push is held until the pipeline releases it
 
 Only the intake sheds under memory pressure. The return leg drains everything the intake holds, so shedding it would stall the stage until the holds expired into duplicates. Both listeners lease held bytes on the runtime's memory guard.
 
-A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode, a run Vector rejects for good (its answer names no record) and a record the next stage dead-letters. With the DLQ off each is dropped and counted, an oversize record under `reason="too_large"` and the rest under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
+A parsed event can take many times the memory of its payload, so the intake splits a batch into pushes that each parse to at most a seventh of the memory guard's limit, 62 MiB with the contract's 512 MiB. A record over that by itself goes to the DLQ unparsed, with its size in the reason. An ordinary log event reaches it near 5 MiB, and one that is mostly text later. Raise the pod's memory limit to carry larger ones, up to 990,000 values in one event, which is as many as the return listener takes.
+
+A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode and a run Vector rejects for good (its answer names no record). A record the next stage's listener rejects is held and retried, because scalo's gRPC client doesn't say whether the rejection can clear. With the DLQ off each is dropped and counted, an oversize record under `reason="too_large"` and the rest under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
 
 ## Key metrics
 

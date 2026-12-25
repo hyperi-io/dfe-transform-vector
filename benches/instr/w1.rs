@@ -11,7 +11,8 @@
 //! and drains to:
 //!
 //! - `control_copy_batch_b100`: a copy of each payload, which no bridge change touches. A copied record.
-//! - `event_batch_b100`: each payload read as the JSON event Vector's protocol carries. A read event.
+//! - `event_batch_b100`: each payload sized against a run's budget, then read as the JSON event
+//!   Vector's protocol carries. A read event.
 //! - `depth_batch_b100`: each event checked against Vector's decode depth. An admitted event.
 //! - `wrap_batch_b100`: each admitted event wrapped as a Vector log event. A wrapped event.
 

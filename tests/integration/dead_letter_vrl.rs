@@ -1,24 +1,28 @@
 // Project:   dfe-transform-vector
 // File:      tests/integration/dead_letter_vrl.rs
-// Purpose:   The size cap's dead letter remap, run through Vector's own VRL
+// Purpose:   The dead letter remaps, run through Vector's own VRL
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The remap that turns a record over the producer's ceiling into scalo's DLQ
-//! entry, run through `vector vrl` so the program is the one the assembler
-//! writes and the VRL is Vector's.
+//! The remaps that turn a record over the producer's ceiling, and one that failed
+//! its transform, into scalo's DLQ entry, run through `vector vrl` so the
+//! program is the one the assembler writes and the VRL is Vector's.
 //!
 //! Skips where no Vector binary is available.
 
 use std::fs;
 use std::process::Command;
 
+use dfe_transform_vector::config::assembler;
+use dfe_transform_vector::config::failed::FAILED_DLQ_LABEL;
 use dfe_transform_vector::config::generate::{
     SIZE_CAP_DLQ_LABEL, generate_sink_yaml, max_record_bytes,
 };
-use dfe_transform_vector::config::loader::{BridgeConfig, SinkConfig};
+use dfe_transform_vector::config::loader::{
+    BridgeConfig, Config, SinkConfig, SourceConfig, TransformConfig,
+};
 use scalo::dlq::DlqConfig;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -43,7 +47,11 @@ fn run_remap(sink: &SinkConfig, events: &[Value]) -> Vec<Value> {
     let program = yaml["transforms"][SIZE_CAP_DLQ_LABEL]["source"]
         .as_str()
         .expect("the remap source");
+    run_vrl(program, events)
+}
 
+/// Run `events` through the VRL `program`, one entry per event.
+fn run_vrl(program: &str, events: &[Value]) -> Vec<Value> {
     let dir = TempDir::new().expect("work dir");
     let (program_file, input_file) = (dir.path().join("dlq.vrl"), dir.path().join("in.json"));
     fs::write(&program_file, program).expect("write the program");
@@ -69,6 +77,65 @@ fn run_remap(sink: &SinkConfig, events: &[Value]) -> Vec<Value> {
         .filter(|line| line.starts_with('{'))
         .map(|line| serde_json::from_str(line).expect("an entry that is JSON"))
         .collect()
+}
+
+/// A failed record names the topic it was read from, which a transform may have
+/// replaced with whatever the record held.
+#[test]
+fn a_failed_records_destination_is_a_topic_name_whatever_the_record_holds() {
+    common::skip_if_no_vector!();
+    let work = TempDir::new().expect("work dir");
+    let transforms = work.path().join("transforms");
+    fs::create_dir_all(&transforms).expect("transforms dir");
+    fs::write(
+        transforms.join("01.yaml"),
+        "transforms:\n  step:\n    type: remap\n    source: '.x = 1'\n",
+    )
+    .expect("transform file");
+    let config = Config {
+        source: SourceConfig {
+            brokers: vec!["kafka:9092".into()],
+            topics: vec!["a_land".into(), "b_land".into()],
+            group_id: "g".into(),
+            ..SourceConfig::default()
+        },
+        sink: json_sink(),
+        transforms: TransformConfig {
+            dir: Some(transforms.to_string_lossy().into_owned()),
+            ..TransformConfig::default()
+        },
+        ..Config::default()
+    };
+    let assembled = work.path().join("config");
+    assembler::assemble(&config, &assembled).expect("assemble");
+    let yaml: Value =
+        scalo::yaml::from_path(assembled.join("90_sink.yaml"), scalo::yaml::Profile::Config)
+            .expect("the assembled sink file");
+    let program = yaml["transforms"][FAILED_DLQ_LABEL]["source"]
+        .as_str()
+        .expect("the remap source");
+
+    let cases = [
+        (json!("a_land"), "a_land".to_owned()),
+        (json!("t".repeat(9_000)), "t".repeat(249)),
+        (json!(""), "syslog_load".to_owned()),
+        (Value::Null, "syslog_load".to_owned()),
+        (json!({"not": "a topic"}), "syslog_load".to_owned()),
+    ];
+    let failed = |topic: &Value| {
+        let dropped = json!({"reason": "error", "message": "it broke"});
+        json!({"topic": topic, "id": 1, "metadata": {"dropped": dropped}})
+    };
+    let mut events: Vec<Value> = cases.iter().map(|(topic, _)| failed(topic)).collect();
+    events.push(json!({"id": 1, "metadata": {"dropped": {"reason": "error"}}}));
+
+    let entries = run_vrl(program, &events);
+
+    assert_eq!(entries.len(), events.len());
+    let expected = cases.iter().map(|(_, destination)| destination.as_str());
+    for (entry, destination) in entries.iter().zip(expected.chain(["syslog_load"])) {
+        assert_eq!(entry["destination"], destination, "{entry}");
+    }
 }
 
 fn json_sink() -> SinkConfig {

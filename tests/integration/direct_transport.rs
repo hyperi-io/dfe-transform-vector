@@ -679,6 +679,67 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
     let _ = task.await;
 }
 
+/// The bridge sizes a run by the runtime's memory guard: a batch goes to Vector
+/// in pushes that fit the pod's memory once parsed, and a record that never
+/// will is dead-lettered without being parsed.
+#[tokio::test]
+async fn a_push_is_split_to_fit_the_pods_memory_and_a_record_that_cannot_is_dead_lettered() {
+    let work = TempDir::new().expect("work dir");
+    let mut config = direct_config(&work, "/nonexistent/vector");
+    config.sink.transport = Transport::Bus;
+    config.sink.topic = "orders_load".into();
+    let (to_vector, pushes) = stand_in_vector(tonic::Code::Ok).await;
+    config.bridge.to_vector = to_vector;
+
+    let dlq_dir = work.path().join("dlq");
+    let dlq = scalo::dlq::Dlq::spawn(
+        &file_dlq(&dlq_dir),
+        DLQ_SERVICE,
+        None,
+        CancellationToken::new(),
+    )
+    .expect("file DLQ");
+    // A seventh of it holds 133,000 parsed values.
+    let guard = MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    );
+    let runtime = BridgeRuntime {
+        dlq: Some(Arc::new(dlq)),
+        memory_guard: Some(Arc::new(guard)),
+        ..lent()
+    };
+    let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
+    wait_for_port(&config.source.listen).await;
+
+    let holding = |values: usize| Record {
+        payload: Bytes::from(format!(r#"{{"x":[{}0]}}"#, "0,".repeat(values))),
+        key: Some("orders_land".into()),
+        headers: Vec::new(),
+        metadata: RecordMeta {
+            timestamp_ms: None,
+            format: PayloadFormat::Json,
+        },
+    };
+    let batch = [60_000, 60_000, 60_000, 200_000, 10].map(holding);
+    let pusher = pusher_with_timeout(&config.source.listen, 20_000).await;
+    let answer = pusher.send_batch(&batch).await;
+    let written = dead_letters_written(&dlq_dir, 1).await;
+    stop.cancel();
+    let _ = task.await;
+
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(*pushes.lock().expect("push log"), [2, 1, 1]);
+    assert_eq!(written.len(), 1, "{written:?}");
+    let reason = written[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("memory limit"), "{reason}");
+}
+
 /// The inbound listener is built armed: a push is answered only once Vector
 /// has taken its records. With nothing listening where Vector should be, the
 /// sender must never be told OK, since an OK here is a record lost on a kill.

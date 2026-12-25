@@ -6,9 +6,9 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! One inbound push as the bridge takes it: each record's payload read as the JSON event Vector's
-//! protocol carries, checked against Vector's decode depth, and wrapped as a Vector log event. The
-//! gRPC hops and Vector's own transforms are outside every arm.
+//! One inbound push as the bridge takes it: each record's payload sized, read as the JSON event
+//! Vector's protocol carries, checked against Vector's decode depth, and wrapped as a Vector log
+//! event. The gRPC hops and Vector's own transforms are outside every arm.
 //!
 //! Each step returns the bytes and the records it made, so teardown's sum is N times the bytes of
 //! one step. The event arm returns the input's length and the later arms the events that
@@ -22,8 +22,11 @@
 
 use bench_harness::{Arm, BatchIteration, select_all};
 use bytes::Bytes;
-use dfe_transform_vector::bridge::{VECTOR_EVENT_LEVELS, as_event, decodes_within};
+use dfe_transform_vector::bridge::{VECTOR_EVENT_LEVELS, as_event, decodes_within, parsed_size};
 use scalo::transport::vector_compat::{event_wrapper_to_json, json_to_event_wrapper};
+
+/// What a run may take once parsed in a pod with the contract's 512 MiB limit.
+const RUN_BUDGET: usize = 62 * 1024 * 1024;
 
 /// One step through an arm's work, returning the bytes and the records it made.
 pub type Step = fn(&mut Push) -> (u64, u64);
@@ -105,11 +108,12 @@ pub fn copy_step(push: &mut Push) -> (u64, u64) {
     (bytes, push.out.len() as u64)
 }
 
-/// Each payload read as the JSON event Vector's protocol carries.
+/// Each payload sized against a run's budget, then read as the JSON event Vector's protocol carries.
 pub fn event_step(push: &mut Push) -> (u64, u64) {
     let mut bytes = 0;
     for payload in &push.payloads {
         bytes += payload.len() as u64;
+        std::hint::black_box(parsed_size(payload, RUN_BUDGET));
         std::hint::black_box(as_event(payload));
     }
     (bytes, push.payloads.len() as u64)
