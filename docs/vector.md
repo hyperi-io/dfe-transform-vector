@@ -98,7 +98,7 @@ With `dlq.enabled: false` an errored record is passed on unchanged unless its tr
 
 On bus a record the broker rejects for good is dropped and counted under `rejected` whatever `dlq` says. With a direct source and a bus sink the broker's rejection comes back to the bridge, so the run it was in goes to the file DLQ.
 
-The `dlq` path is an emptyDir with a 1 GiB limit, so the files go with the pod unless `writablePaths.dlq.persistence.enabled` gives it a claim, and Kubernetes evicts a pod that writes past the limit. A direct run that can't write its file DLQ doesn't start. Point `dlq.file.path` at a directory you can write.
+The `dlq` path is an emptyDir with a 1 GiB limit, so the files go with the pod unless `writablePaths.dlq.persistence.enabled` gives it a claim, and by default the files take no more than that, the oldest going first. Kubernetes evicts a pod that writes past the volume's limit, so raise both together. A direct run that can't write its file DLQ doesn't start. Point `dlq.file.path` at a directory you can write.
 
 On bus Vector holds the records, bounded by its `buffer` settings and the container's memory limit.
 

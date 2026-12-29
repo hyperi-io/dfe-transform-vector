@@ -148,7 +148,7 @@ A parsed event can take many times the memory of its payload, so the intake spli
 
 An ordinary log event reaches that near 5 MiB, and one that is mostly text later. Raise the pod's memory limit to carry larger ones. The intake still rejects a push over 16 MiB, and an event holding over 990,000 values goes to the DLQ because the return listener takes no more.
 
-A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode and a run Vector rejects for good (its answer names no record). A record the next stage's listener rejects is held and retried, because scalo's gRPC client doesn't say whether the rejection can clear.
+A record over the next stage's size ceiling goes to the DLQ. So does a record nested too deep for Vector to decode and every record of a request Vector rejects for good (its answer names no record). A request rejected for its size goes again in halves, so just the record that is too large ends there. A record the next stage's listener rejects is held and retried, because scalo's gRPC client doesn't say whether the rejection can clear.
 
 With the DLQ off, an oversize record is dropped and counted under `reason="too_large"`. One nested too deep, holding too many values or too large once parsed, and a run Vector rejects, are dropped and counted under `reason="rejected"`. A failed bridge leg stops the process with a non-zero exit, because its senders would otherwise retry forever against a live pod.
 

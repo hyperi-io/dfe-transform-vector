@@ -49,7 +49,7 @@
 //! A record leaves without being delivered only when no resend could deliver
 //! it: one over the next stage's message-size ceiling, one nested too deep for
 //! Vector to decode, one too large for the pod's memory once parsed, one with
-//! more values than the return listener takes, or one in a run Vector rejects
+//! more values than the return listener takes, or one in a request Vector rejects
 //! for good. Each goes to the DLQ, and its push is answered
 //! once the DLQ holds it. With `dlq.enabled` off it is dropped and counted in
 //! `pipeline_dead_letters_dropped_total`.
@@ -554,22 +554,16 @@ async fn run_inbound(
                         if events.is_empty() {
                             continue;
                         }
-                        match to_vector.send_events_status(&events).await {
-                            Ok(()) => {}
-                            Err(status) if VectorCompatClient::is_permanent_rejection(&status) => {
-                                warn!(
-                                    code = ?status.code(),
-                                    message = status.message(),
-                                    records = sent.len(),
-                                    "Vector rejected the records for good -- handing them to \
-                                     the DLQ"
-                                );
-                                let reason = format!(
-                                    "Vector rejected the run for good ({:?}): {}",
-                                    status.code(),
-                                    status.message()
-                                );
-                                dead_letter_rejected(&sent, &reason, &refusals);
+                        match to_vector.send_events_rejected(&events).await {
+                            Ok(rejected) => {
+                                for (held, status) in rejected {
+                                    let reason = format!(
+                                        "Vector rejected the request for good ({:?}): {}",
+                                        status.code(),
+                                        status.message()
+                                    );
+                                    dead_letter_rejected(&sent[held], &reason, &refusals);
+                                }
                             }
                             Err(status) => {
                                 warn!(
@@ -588,9 +582,14 @@ async fn run_inbound(
         .await
 }
 
-/// Hand `records`, a run Vector refused for good, to the DLQ under `reason`.
-/// Vector's answer names no record, so the whole run goes.
+/// Hand `records`, those of one request Vector rejected for good, to the DLQ.
+/// Vector's answer names no record, so all of the request goes.
 fn dead_letter_rejected(records: &[&Record], reason: &str, refusals: &Refusals) {
+    warn!(
+        reason,
+        records = records.len(),
+        "handing records to the DLQ"
+    );
     for record in records {
         refusals.dead_letter(record, reason);
     }

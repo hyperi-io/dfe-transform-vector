@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use scalo::dlq::DlqConfig;
+use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig};
 use scalo::tls::{CryptoProfile, KeyShare, ProfileSettings};
 use scalo::transport::kafka::{
     MESSAGE_MAX_BYTES, librdkafka_tls_settings, merge_librdkafka_layers,
@@ -381,10 +381,11 @@ fn size_cap_filter_component(sink: &SinkConfig, inputs: &[String]) -> Mapping {
 
 /// The most bytes of a dead letter's payload and copied header: `dlq`'s
 /// `max_payload_bytes`, held to what the sink's Kafka ceiling takes once the
-/// payload is base64. A `null` there is no limit, which leaves the ceiling.
+/// payload is base64. Unset is scalo's own limit for Kafka, and a
+/// `null` is no limit, which leaves the ceiling.
 #[must_use]
 pub fn dead_letter_payload_cap(sink: &SinkConfig, dlq: &DlqConfig) -> u64 {
-    let configured = dlq.max_payload_bytes.map_or(u64::MAX, |n| n as u64);
+    let configured = dlq.max_payload_bytes.unwrap_or(DEFAULT_MAX_PAYLOAD_BYTES) as u64;
     let kafka_fit = max_record_bytes(sink).saturating_sub(DLQ_ENVELOPE_BYTES) / 2;
     configured.min(kafka_fit)
 }
@@ -1065,7 +1066,6 @@ fn key(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES;
 
     use super::*;
     use crate::config::{
@@ -1465,7 +1465,8 @@ mod tests {
         for (ceiling, configured, cap) in [
             (None, Some(DEFAULT_MAX_PAYLOAD_BYTES), 524_288_u64),
             (None, Some(1024), 1024),
-            (None, None, 8_384_448),
+            (None, None, 524_288),
+            (None, Some(usize::MAX), 8_384_448),
             (Some("200000"), None, 95_840),
             (Some("200000"), Some(DEFAULT_MAX_PAYLOAD_BYTES), 95_840),
             (Some("8192"), Some(DEFAULT_MAX_PAYLOAD_BYTES), 0),
