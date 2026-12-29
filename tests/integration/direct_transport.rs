@@ -888,12 +888,13 @@ async fn a_start_with_no_batch_engine_is_refused() {
 #[tokio::test]
 async fn a_start_that_cannot_write_its_dead_letters_is_refused() {
     // What sits in the way: a file where the directory goes, or a directory
-    // where the file goes.
-    for (in_the_way, enabled, refused) in [
-        (None, true, false),
-        (Some("file"), true, true),
-        (Some("directory"), true, true),
-        (Some("file"), false, false),
+    // where the file goes. The last case leaves no backend on.
+    for (in_the_way, enabled, file_on, refused) in [
+        (None, true, true, false),
+        (Some("file"), true, true, true),
+        (Some("directory"), true, true, true),
+        (Some("file"), false, true, false),
+        (None, true, false, true),
     ] {
         let work = TempDir::new().expect("work dir");
         let dir = work.path().join("dlq");
@@ -906,12 +907,13 @@ async fn a_start_that_cannot_write_its_dead_letters_is_refused() {
         let mut config = direct_config(&work, "/nonexistent/vector");
         config.dlq.0 = file_dlq(&dir);
         config.dlq.0.enabled = enabled;
+        config.dlq.0.file.enabled = file_on;
 
-        let started = dead_letter_queue(&config).await.map(drop);
+        let started = dead_letter_queue(&config).map(drop);
         assert_eq!(
             started.is_err(),
             refused,
-            "{in_the_way:?} in the way, dlq {enabled}: {started:?}"
+            "{in_the_way:?} in the way, dlq {enabled}, file {file_on}: {started:?}"
         );
         if let Err(e) = started {
             assert!(e.to_string().contains("dlq"), "{e}");

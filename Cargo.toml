@@ -51,6 +51,7 @@ scalo = { version = ">=2.15.1, <3", features = [
     "lifecycle",
     "logger",
     "metrics",
+    "runtime",
     "scaling",
     "service-metrics",
     "transport-grpc",

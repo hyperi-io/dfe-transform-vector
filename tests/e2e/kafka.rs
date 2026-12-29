@@ -15,8 +15,8 @@
 //! auto-injection, and DAG wiring.
 //!
 //! **Backend selection** (automatic -- see `tests/common/mod.rs`):
-//! 1. Live cluster from `.env` (preferred -- realistic multi-broker setup, faster).
-//! 2. The run's shared Apache Kafka broker (fallback when live is unavailable).
+//! 1. The cluster `KAFKA_BROKERS` names, which fails the test when it refuses.
+//! 2. With none named, the run's shared Apache Kafka broker.
 //! 3. Skipped entirely if neither is available.
 //!
 //! Requires Vector binary. Skips gracefully if not found.
@@ -175,6 +175,17 @@ fn config_from_kafka_test_config(
         },
         ..Default::default()
     }
+}
+
+/// A named cluster is never swapped for a container.
+#[tokio::test]
+#[should_panic(expected = "refuses the connection")]
+async fn a_named_cluster_that_refuses_fails_the_test() {
+    let named = KafkaConfig {
+        brokers: vec!["127.0.0.1:1".into()],
+        ..Default::default()
+    };
+    KafkaFixture::named_or_shared(Some(named), "refused").await;
 }
 
 #[tokio::test]

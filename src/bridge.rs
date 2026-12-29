@@ -204,28 +204,13 @@ pub struct BridgeRuntime {
 ///
 /// # Errors
 ///
-/// The DLQ can't be spawned from `config`, or is on and can't open its files:
-/// the first dead letter would hold its push for ever.
-pub async fn dead_letter_queue(config: &Config) -> Result<Dlq> {
-    let dlq = Dlq::spawn(&config.dlq.0, DLQ_SERVICE, None, CancellationToken::new())
-        .map_err(|e| Error::Config(format!("dlq: {e}")))?;
-    if config.dlq.0.enabled {
-        let dir = config.dlq.0.file.path.join(DLQ_SERVICE);
-        let refuse =
-            |e: String| Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()));
-        // An empty write fails where no backend started. A file that will not
-        // open is a WARN to scalo, which tries again at the first dead letter.
-        dlq.write_confirmed(Vec::new())
-            .await
-            .map_err(|e| refuse(e.to_string()))?;
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(dir.join("dlq.ndjson"))
-            .await
-            .map_err(|e| refuse(e.to_string()))?;
-    }
-    Ok(dlq)
+/// The DLQ can't be spawned from `config`, or is on with no backend or with files
+/// it can't open: the first dead letter would hold its push for ever.
+pub fn dead_letter_queue(config: &Config) -> Result<Dlq> {
+    let refuse = |e: scalo::dlq::DlqError| Error::Config(format!("dlq: {e}"));
+    // `spawn` starts a config with no backend on, and fails every write after.
+    config.dlq.0.validate().map_err(refuse)?;
+    Dlq::spawn(&config.dlq.0, DLQ_SERVICE, None, CancellationToken::new()).map_err(refuse)
 }
 
 /// The half that carries records INTO Vector.
