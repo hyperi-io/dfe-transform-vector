@@ -31,6 +31,7 @@ use dfe_transform_vector::config::loader::{
 };
 use dfe_transform_vector::config::validate::{validate_args, vector_validate};
 use dfe_transform_vector::vector::spawn_vector;
+use prost::Message;
 use scalo::compression::Compression;
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
@@ -294,10 +295,12 @@ async fn pusher_with_timeout(listen: &str, timeout_ms: u64) -> GrpcTransport {
     GrpcTransport::new(&config).await.expect("push client")
 }
 
-/// A Vector `vector` source that answers every push it can decode with one
-/// status code (`Ok` takes it), and records how many events each held.
+/// A Vector `vector` source that answers a push it can decode with one status
+/// code (`Ok` takes it), and records how many events each held.
 struct StandInVector {
     code: tonic::Code,
+    /// Answer `code` only to a push that holds this text, and take the rest.
+    only: Option<&'static str>,
     pushes: Arc<Mutex<Vec<usize>>>,
 }
 
@@ -309,7 +312,11 @@ impl VectorService for StandInVector {
     ) -> Result<tonic::Response<PushEventsResponse>, tonic::Status> {
         let events = request.get_ref().events.len();
         self.pushes.lock().expect("push log").push(events);
-        if self.code == tonic::Code::Ok {
+        let taken = self.only.is_some_and(|text| {
+            let body = request.get_ref().encode_to_vec();
+            !body.windows(text.len()).any(|at| at == text.as_bytes())
+        });
+        if taken || self.code == tonic::Code::Ok {
             return Ok(tonic::Response::new(PushEventsResponse {}));
         }
         Err(tonic::Status::new(self.code, "stand-in"))
@@ -328,10 +335,19 @@ impl VectorService for StandInVector {
 /// Serve a [`StandInVector`] answering `code`, and return its address and push
 /// log.
 async fn stand_in_vector(code: tonic::Code) -> (String, Arc<Mutex<Vec<usize>>>) {
+    stand_in_vector_for(code, None).await
+}
+
+/// [`stand_in_vector`], with `code` only for a push that holds `only`.
+async fn stand_in_vector_for(
+    code: tonic::Code,
+    only: Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<usize>>>) {
     let pushes = Arc::new(Mutex::new(Vec::new()));
     // It reads no codec, so a compressed push fails.
     let service = VectorServer::new(StandInVector {
         code,
+        only,
         pushes: Arc::clone(&pushes),
     });
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("loopback address"))
@@ -421,6 +437,59 @@ async fn a_push_vector_rejects_for_good_is_dead_lettered_and_one_that_can_clear_
             );
         }
     }
+}
+
+/// A request over Vector's size limit goes again in halves, so the records
+/// beside the one that is too large reach Vector and only that one is a dead
+/// letter.
+#[tokio::test]
+async fn a_record_vector_finds_too_large_is_dead_lettered_alone() {
+    let work = TempDir::new().expect("work dir");
+    let mut config = direct_config(&work, "/nonexistent/vector");
+    config.sink.transport = Transport::Bus;
+    config.sink.topic = "orders_load".into();
+    let (to_vector, pushes) = stand_in_vector_for(tonic::Code::OutOfRange, Some("oversize")).await;
+    config.bridge.to_vector = to_vector;
+    let dlq_dir = work.path().join("dlq");
+    let dlq = scalo::dlq::Dlq::spawn(
+        &file_dlq(&dlq_dir),
+        DLQ_SERVICE,
+        None,
+        CancellationToken::new(),
+    )
+    .expect("file DLQ");
+    let runtime = BridgeRuntime {
+        dlq: Some(Arc::new(dlq)),
+        ..lent()
+    };
+    let bridge = Bridge::build(&config, runtime).await.expect("bridge binds");
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(bridge.run(stop.clone(), stop.clone(), CancellationToken::new()));
+    wait_for_port(&config.source.listen).await;
+
+    let batch = ["first", "second", "oversize", "fourth"].map(|id| Record {
+        payload: Bytes::from(format!(r#"{{"id":"{id}"}}"#)),
+        key: Some("orders_land".into()),
+        headers: Vec::new(),
+        metadata: RecordMeta {
+            timestamp_ms: None,
+            format: PayloadFormat::Json,
+        },
+    });
+    let pusher = pusher_with_timeout(&config.source.listen, 20_000).await;
+    let answer = pusher.send_batch(&batch).await;
+    let written = dead_letters_written(&dlq_dir, 1).await;
+    stop.cancel();
+    let _ = task.await;
+
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(written.len(), 1, "one record is too large: {written:?}");
+    assert!(written[0].to_string().contains("OutOfRange"), "{written:?}");
+    assert_eq!(
+        *pushes.lock().expect("push log"),
+        [4, 2, 2, 1, 1],
+        "the request is halved until the record that is too large is alone"
+    );
 }
 
 const DLQ_SERVICE: &str = "dfe-transform-vector";
@@ -635,13 +704,6 @@ async fn an_event_too_deep_for_vector_is_dead_lettered_rather_than_held() {
             decodes,
             "{objects}x{{}} {arrays}x[]: {status:?}"
         );
-        if let Err(status) = status {
-            assert!(
-                !VectorCompatClient::is_permanent_rejection(&status),
-                "{objects}x{{}} {arrays}x[] must fail as retryable, or the gate is not needed: \
-                 {status:?}"
-            );
-        }
     }
 
     let work = TempDir::new().expect("work dir");

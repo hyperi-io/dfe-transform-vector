@@ -223,7 +223,7 @@ Kafka is whatever broker `source.brokers` and `sink.brokers` reach. The direct t
 | Dead-letter queue | Records that can't be delivered | `dfe_transform_dlq` on the bus, a file spool on direct |
 | dfe-engine | Writing a deployment per source config | - |
 
-- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON, nest too deep for Vector, hold over 990,000 values or are too large for the pod's memory once parsed, and runs Vector rejects for good.
+- The dead-letter queue takes records that fail a transform and records over the next hop's size ceiling. On direct it also takes records that aren't JSON, nest too deep for Vector, hold over 990,000 values or are too large for the pod's memory once parsed, and requests Vector rejects for good.
 - dfe-infra's `apps.yaml` declares the app, so dfe-engine has no code for it.
 
 ## Deployment variants
