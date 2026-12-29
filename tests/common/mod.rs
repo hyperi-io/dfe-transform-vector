@@ -1,7 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 // Project:   dfe-transform-vector
 // File:      tests/common/mod.rs
-// Purpose:   Shared test infrastructure: live-first Kafka, else scalo's shared broker
+// Purpose:   Shared test infrastructure: a named Kafka, else scalo's shared broker
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -9,14 +9,13 @@
 
 //! Shared test helpers for integration and e2e tests.
 //!
-//! ## Kafka test fixture -- live first, then the run's shared broker
+//! ## Kafka test fixture -- a named cluster, else the run's shared broker
 //!
-//! Priority order (automatic -- no TEST_MODE env needed):
-//! 1. **Live cluster** -- if `.env` credentials authenticate successfully.
-//!    Faster and more realistic (cluster, not single-node).
-//! 2. **Shared broker** -- scalo's `shared_service` broker, one PLAINTEXT
-//!    container for the whole test run, joined by every nextest process.
-//! 3. **Skip** -- if neither is available (no env creds AND no Docker).
+//! 1. **Named cluster** -- the one `KAFKA_BROKERS` names, in the environment or
+//!    `.env`. The test fails when it refuses the connection.
+//! 2. **Shared broker** -- with none named, scalo's `shared_service` broker, one
+//!    PLAINTEXT container for the whole test run, joined by every nextest process.
+//! 3. **Skip** -- if neither is available (no cluster named AND no Docker).
 //!
 //! scalo names and labels every container and removes it when the run ends.
 //! A SCRAM broker is a test's own, removed when its fixture drops.
@@ -47,9 +46,9 @@ pub mod metrics_fixture;
 /// Which backend the current test fixture resolved to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixtureMode {
-    /// Live cluster from `.env` / environment variables (preferred).
+    /// The cluster `KAFKA_BROKERS` names.
     Live,
-    /// A broker container scalo started (fallback).
+    /// A broker container scalo started.
     Container,
 }
 
@@ -79,40 +78,32 @@ impl KafkaFixture {
         }
     }
 
-    /// Acquire a Kafka fixture: the live cluster, else the run's shared broker.
+    /// Acquire a Kafka fixture: the named cluster, else the run's shared broker.
     ///
-    /// Returns `None` if neither live nor Docker are available -- callers
-    /// should skip the test in that case.
-    pub async fn acquire(_test: &str) -> Option<Self> {
+    /// Returns `None` when no cluster is named and no container can be started --
+    /// callers should skip the test in that case.
+    pub async fn acquire(test: &str) -> Option<Self> {
         load_dotenv();
+        Self::named_or_shared(live_config_from_env(), test).await
+    }
 
-        // 1. Try live cluster (real authenticated connection probe)
-        if let Some(fixture) = try_live_cluster().await {
-            eprintln!(
-                "kafka fixture: using LIVE cluster at {:?}",
-                fixture.config.brokers
-            );
-            return Some(fixture);
-        }
-
-        // 2. Fall back to the run's shared broker
-        match shared_broker().await {
-            Ok(fixture) => {
-                eprintln!(
-                    "kafka fixture: using the SHARED BROKER at {:?} \
-                     (live cluster unavailable -- check .env or OpenBao creds)",
-                    fixture.config.brokers
-                );
-                Some(fixture)
-            }
-            Err(e) => {
-                eprintln!(
-                    "kafka fixture: UNAVAILABLE -- live cluster unreachable \
-                     AND no broker container: {e}"
-                );
-                None
-            }
-        }
+    /// The `named` cluster, which fails the test when it refuses, else the run's
+    /// shared broker.
+    pub async fn named_or_shared(named: Option<KafkaConfig>, test: &str) -> Option<Self> {
+        let Some(config) = named else {
+            return Self::hermetic(test).await;
+        };
+        assert!(
+            tcp_reachable(&config.brokers).await && authenticated_probe(&config).await,
+            "KAFKA_BROKERS names {:?}, which refuses the connection",
+            config.brokers
+        );
+        eprintln!("kafka fixture: using LIVE cluster at {:?}", config.brokers);
+        Some(Self {
+            config,
+            mode: FixtureMode::Live,
+            broker: None,
+        })
     }
 
     /// Acquire the run's shared broker container, never the live cluster.
@@ -199,27 +190,6 @@ fn live_config_from_env() -> Option<KafkaConfig> {
             .map(SensitiveString::new),
         librdkafka_overrides,
         ..Default::default()
-    })
-}
-
-/// Probe the live cluster: TCP + authenticated metadata fetch.
-///
-/// Returns `Some(fixture)` only if the full handshake succeeds -- stale
-/// SASL creds count as a failure, falling back to the shared broker.
-async fn try_live_cluster() -> Option<KafkaFixture> {
-    let cfg = live_config_from_env()?;
-    if !tcp_reachable(&cfg.brokers).await {
-        return None;
-    }
-    // Authenticated probe -- if SASL creds are stale, this fails and we
-    // fall through to the shared broker.
-    if !authenticated_probe(&cfg).await {
-        return None;
-    }
-    Some(KafkaFixture {
-        config: cfg,
-        mode: FixtureMode::Live,
-        broker: None,
     })
 }
 

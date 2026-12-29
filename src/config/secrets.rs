@@ -235,7 +235,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 /// Write `value` to `path`, readable by this user alone, replacing any file
 /// there in one step. The value goes to a sibling first and is then moved over
 /// `path`, so a reader finds the old file or the new one, never a truncated one.
-fn write_private(path: &Path, value: &str) -> Result<()> {
+pub(super) fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut staged = path.as_os_str().to_owned();
@@ -250,6 +250,10 @@ fn write_private(path: &Path, value: &str) -> Result<()> {
     file.write_all(value.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&staged, path)?;
+    // The rename is durable only once the folder holding it is synced.
+    if let Some(folder) = path.parent() {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
     Ok(())
 }
 

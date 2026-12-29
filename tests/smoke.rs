@@ -11,6 +11,8 @@
 //! reach production. These run on every push and require no external
 //! dependencies (no servers, no network).
 
+use std::io::{BufRead as _, BufReader};
+use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dfe_transform_vector::config::Config;
@@ -407,4 +409,36 @@ fn cli_emit_compose_produces_output() {
         stdout.contains("dfe-transform-vector"),
         "emit-compose should produce compose fragment"
     );
+}
+
+/// One worker is what a CPU limit under one core gives Tokio.
+#[test]
+fn the_runtime_has_at_least_two_workers() {
+    let dir = tempfile::tempdir().expect("run dir");
+    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/configs/minimal.yaml");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-transform-vector"))
+        .arg("--config")
+        .arg(config)
+        .args(["--log-format", "json", "--log-level", "info"])
+        .args(["--metrics-addr", "127.0.0.1:0", "run"])
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("DFE_TRANSFORM_VECTOR_VERSION_CHECK__ENABLED", "false")
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start dfe-transform-vector");
+
+    // Reading ends at the start line, or when the process exits without one.
+    let log = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let started = log
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.contains("starting dfe-transform-vector"));
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let started = started.expect("a start line");
+    assert!(started.contains(r#""workers":2"#), "{started}");
 }

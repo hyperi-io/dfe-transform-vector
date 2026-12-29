@@ -17,8 +17,7 @@
 //! Nothing here applies while `dlq.enabled` is false.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -31,6 +30,7 @@ use super::generate::{
     header_copy_vrl, vrl_string,
 };
 use super::loader::Config;
+use super::secrets::write_private;
 use super::transforms::LoadedTransform;
 use super::wiring::WiringResult;
 
@@ -102,14 +102,7 @@ fn is_key(kept: &str) -> bool {
 /// Write a new key to `path`, readable by this user alone.
 fn write_key(path: &Path) -> io::Result<String> {
     let key = random_key();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(key.as_bytes())?;
-    file.sync_all()?;
+    write_private(path, &key)?;
     Ok(key)
 }
 
@@ -402,5 +395,32 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_new_key_replaces_the_old_one_whole_and_is_synced_into_its_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(RETURNED_KEY_FILE);
+        let staged = dir.path().join(format!("{RETURNED_KEY_FILE}.new"));
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                .expect("set the folder's mode");
+        };
+        std::fs::write(&path, "_dfe_dead_letter_cut").expect("a cut key");
+
+        std::fs::create_dir(&staged).expect("a folder at the staged name");
+        assert!(write_key(&path).is_err());
+        let old = std::fs::read_to_string(&path).expect("the old file");
+        assert_eq!(old, "_dfe_dead_letter_cut");
+        std::fs::remove_dir(&staged).expect("free the staged name");
+
+        // Write and search only, so the folder can't be opened to sync it.
+        set_mode(0o300);
+        let opens = std::fs::File::open(dir.path()).is_ok();
+        let kept = write_key(&path);
+        set_mode(0o700);
+        assert_eq!(kept.is_err(), !opens, "{:?}", kept.err());
     }
 }

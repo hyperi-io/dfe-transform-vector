@@ -57,17 +57,10 @@ fn load_from_directory(dir: &str) -> Result<Vec<LoadedTransform>> {
         )));
     }
 
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir_path)
+    let entries = std::fs::read_dir(dir_path)
         .map_err(|e| crate::Error::Config(format!("failed to read transforms dir {dir}: {e}")))?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("yaml" | "yml") => Some(path),
-                _ => None,
-            }
-        })
-        .collect();
+        .map(|entry| entry.map(|entry| entry.path()));
+    let mut paths = yaml_paths(dir, entries)?;
 
     // Sort by filename for deterministic ordering
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
@@ -78,6 +71,28 @@ fn load_from_directory(dir: &str) -> Result<Vec<LoadedTransform>> {
         "loading transforms from directory"
     );
     load_files(&paths)
+}
+
+/// The `.yaml` and `.yml` paths among `entries` of the directory `dir`.
+fn yaml_paths(
+    dir: &str,
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| {
+            crate::Error::Config(format!(
+                "failed to read an entry of transforms dir {dir}: {e}"
+            ))
+        })?;
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yaml" | "yml")
+        ) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// Load transform files from an explicit path list.
@@ -106,6 +121,21 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_directory_scan_reports_its_folder_and_error() {
+        let entries = [
+            Ok(PathBuf::from("/etc/transforms/01_parse.yaml")),
+            Err(std::io::Error::other("input/output error")),
+        ];
+
+        let refused = yaml_paths("/etc/transforms", entries)
+            .unwrap_err()
+            .to_string();
+
+        assert!(refused.contains("/etc/transforms"), "{refused}");
+        assert!(refused.contains("input/output error"), "{refused}");
+    }
 
     #[test]
     fn load_from_dir_sorts_by_name() {

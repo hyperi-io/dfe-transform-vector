@@ -30,8 +30,8 @@ Opt-in (`#[ignore]`) cases are the full tier: `vector_validate` runs Vector's va
 
 There is no mode switch. `KafkaFixture::acquire` resolves a broker by itself:
 
-1. A live cluster, if `KAFKA_BROKERS` (and any SASL settings) in `.env` authenticate against it. Faster, and a multi-broker cluster.
-2. Otherwise the run's shared broker: one single-node Apache Kafka, scalo's `KAFKA_IMAGE`, that scalo's `shared_service` starts for the whole run and every test process joins. The first test that needs it starts it on the local Docker daemon, locally and in CI alike, and a watcher removes it when the run's last test process exits.
+1. The cluster `KAFKA_BROKERS` names, in the environment or `.env`, with any SASL settings. A test fails when it refuses the connection.
+2. With none named, the run's shared broker: one single-node Apache Kafka, scalo's `KAFKA_IMAGE`, that scalo's `shared_service` starts for the whole run and every test process joins. The first test that needs it starts it on the local Docker daemon, locally and in CI alike, and a watcher removes it when the run's last test process exits.
 3. A skip, when neither is available. In CI that is an assertion failure instead: a test that skips when its environment disappears is not a gate.
 
 `KafkaFixture::hermetic` skips step 1 outright and takes the shared broker.

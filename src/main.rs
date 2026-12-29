@@ -185,8 +185,15 @@ impl ServiceApp for App {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() -> std::io::Result<()> {
+    // scalo's runtime keeps two workers where a CPU limit under one core gives Tokio one.
+    scalo::runtime::multi_thread()
+        .build()?
+        .block_on(Box::pin(run()));
+    Ok(())
+}
+
+async fn run() {
     let mut app = App::parse();
     // `assemble`, the metrics address and the reload watch read the file `run_app` loads.
     app.common.config = app.common.config_path(ENV_PREFIX);
@@ -262,6 +269,7 @@ async fn run_transform_service(
     info!(
         pipeline = %config.pipeline.name,
         version = env!("CARGO_PKG_VERSION"),
+        workers = tokio::runtime::Handle::current().metrics().num_workers(),
         "starting dfe-transform-vector"
     );
 
@@ -402,7 +410,7 @@ async fn run_transform_service(
     let inbound_stop = runtime.shutdown.child_token();
     let outbound_stop = CancellationToken::new();
     let dlq = if bridge::is_enabled(&config) {
-        Some(bridge::dead_letter_queue(&config).await?)
+        Some(bridge::dead_letter_queue(&config)?)
     } else {
         None
     };
