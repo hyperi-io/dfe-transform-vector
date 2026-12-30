@@ -184,7 +184,7 @@ pub fn contract() -> DeploymentContract {
                 "dlq",
                 scalo::dlq::FileDlqConfig::default().path.to_string_lossy(),
             )
-            .size_limit("1Gi"),
+            .size_limit("2Gi"),
         ],
         termination_grace_seconds: 90,
         // No rdkafka client runs here, and the supervisor writes the Vector child's floor itself.
@@ -513,16 +513,24 @@ mod tests {
     /// The bridge's file DLQ writes under a read-only root filesystem, so its
     /// directory needs an ungated writable path, or the DLQ starts with no
     /// backend and holds every block that has a dead letter. The senders decide
-    /// how much lands there, so the path has a size limit.
+    /// how much lands there, so the path has a size limit, above the files' own
+    /// total for what a rotation holds for a moment.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
+        use scalo::deployment::test_support::memory_quantity_bytes;
+
         let c = contract();
-        let dir = crate::config::Config::default().dlq.0.file.path;
+        let file = crate::config::Config::default().dlq.0.file;
+        let total = file.to_writer_config().write.max_total_bytes;
+        let total = total.expect("the files have a total limit");
+        let dir = file.path;
         assert!(c.security.read_only_root_filesystem);
         assert!(
-            c.writable_paths
-                .iter()
-                .any(|w| w.when.is_none() && dir.starts_with(&w.path) && !w.size_limit.is_empty()),
+            c.writable_paths.iter().any(|w| {
+                w.when.is_none()
+                    && dir.starts_with(&w.path)
+                    && memory_quantity_bytes(&w.size_limit).is_some_and(|limit| limit > total)
+            }),
             "no bounded writable path covers {}: {:?}",
             dir.display(),
             c.writable_paths
