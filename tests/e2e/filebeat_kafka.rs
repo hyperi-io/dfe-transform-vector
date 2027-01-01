@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaTransport};
 use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
 
+use super::bounded::{BROKER, Reader, within, within_limit};
 use crate::common::{self, KafkaFixture};
 use crate::filebeat_cases as fb;
 
@@ -233,7 +234,7 @@ async fn stop(app: &mut tokio::process::Child) {
         .is_err()
     {
         let _ = app.start_kill();
-        let _ = app.wait().await;
+        let _ = within("killing the app", app.wait()).await;
     }
 }
 
@@ -245,14 +246,14 @@ async fn drain(
     want: usize,
     timeout: Duration,
 ) -> Vec<serde_json::Value> {
-    let consumer = KafkaTransport::new(&client_config(base, &[topic], group))
+    let consumer = Reader::open(&client_config(base, &[topic], group))
         .await
         .unwrap_or_else(|e| panic!("consumer on {topic}: {e}"));
     let mut out = Vec::with_capacity(want);
     let deadline = Instant::now() + timeout;
     let mut last_err = None;
     while out.len() < want && Instant::now() < deadline {
-        match consumer.recv(want).await {
+        match within("receiving from a topic", consumer.recv(want)).await {
             Ok(batch) => {
                 for record in &batch.records {
                     match serde_json::from_slice(&record.payload) {
@@ -260,7 +261,8 @@ async fn drain(
                         Err(e) => panic!("payload on {topic} is not JSON: {e}"),
                     }
                 }
-                let _ = consumer.commit(&batch.commit_tokens).await;
+                let commit = consumer.commit(&batch.commit_tokens);
+                let _ = within("committing", commit).await;
             }
             // A broker the client is still reconnecting to answers with a
             // transport error, which the deadline is already there to bound.
@@ -276,7 +278,7 @@ async fn drain(
         "recv on {topic} never succeeded within {timeout:?}: {}",
         last_err.unwrap_or_default()
     );
-    let _ = consumer.close().await;
+    consumer.close("closing the consumer").await;
     out
 }
 
@@ -333,7 +335,13 @@ async fn filebeat_cases_round_trip_through_vector() {
         eprintln!("SKIP: no Vector binary (run scripts/fetch-vector.sh)");
         return;
     };
-    let Some(fixture) = KafkaFixture::hermetic("filebeat-cases-round-trip").await else {
+    let Some(fixture) = within_limit(
+        "starting the broker",
+        BROKER,
+        KafkaFixture::hermetic("filebeat-cases-round-trip"),
+    )
+    .await
+    else {
         common::require_service_in_ci("Kafka", "no Docker to start a broker container");
         eprintln!("SKIP: no Docker, so this test cannot own a broker.");
         return;
@@ -348,19 +356,20 @@ async fn filebeat_cases_round_trip_through_vector() {
 
     let admin =
         KafkaAdmin::new(&client_config(&base, &[LAND_TOPIC], "ws21-admin")).expect("admin client");
-    admin
-        .create_topics(&[(LAND_TOPIC, 1, 1), (LOAD_TOPIC, 1, 1)])
+    let topics = [(LAND_TOPIC, 1, 1), (LOAD_TOPIC, 1, 1)];
+    within("creating the topics", admin.create_topics(&topics))
         .await
         .expect("create the source-bound topics");
 
-    let producer = KafkaTransport::new(&client_config(&base, &[LAND_TOPIC], "ws21-seed"))
+    let producer = within("building the producer", KafkaTransport::sender(&base))
         .await
         .expect("seed producer");
     // `send`'s first argument is the DESTINATION, which for Kafka is the topic
     // name rather than a partition key.
     for (i, event) in inputs.iter().enumerate() {
         let payload = serde_json::to_vec(event).expect("event serialises");
-        let sent = producer.send(LAND_TOPIC, bytes::Bytes::from(payload)).await;
+        let send = producer.send(LAND_TOPIC, bytes::Bytes::from(payload));
+        let sent = within("seeding the land topic", send).await;
         assert!(
             matches!(
                 sent,

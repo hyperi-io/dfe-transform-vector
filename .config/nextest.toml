@@ -1,0 +1,4 @@
+# The slowest e2e test takes under 2 minutes, so one still running at 10 has hung.
+[[profile.default.overrides]]
+filter = "binary(e2e)"
+slow-timeout = { period = "60s", terminate-after = 10 }
