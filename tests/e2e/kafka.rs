@@ -50,6 +50,7 @@ use tokio::process::Command;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use super::bounded::{BROKER, Reader, off_thread, within, within_limit};
 use crate::common::{CERTIFICATE_VERIFICATION_KEY, KafkaFixture, vector_binary_path};
 
 /// Generate a unique topic suffix per test run to avoid collisions.
@@ -193,7 +194,13 @@ async fn a_named_cluster_that_refuses_fails_the_test() {
 async fn e2e_kafka_pipeline_produces_consumes_with_transform() {
     crate::common::skip_if_no_vector!();
 
-    let Some(fixture) = KafkaFixture::acquire("kafka-pipeline-produces-consumes").await else {
+    let Some(fixture) = within_limit(
+        "starting the broker",
+        BROKER,
+        KafkaFixture::acquire("kafka-pipeline-produces-consumes"),
+    )
+    .await
+    else {
         crate::common::require_service_in_ci("Kafka", "live unreachable and no Docker");
         eprintln!("Skipping: no Kafka backend available (live unreachable AND no Docker)");
         return;
@@ -213,10 +220,12 @@ async fn e2e_kafka_pipeline_produces_consumes_with_transform() {
     admin_cfg.topics = vec![source_topic.clone()];
     let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
 
-    admin
-        .create_topics(&[(&source_topic, 1, 1), (&sink_topic, 1, 1)])
-        .await
-        .expect("create topics");
+    within(
+        "creating the topics",
+        admin.create_topics(&[(&source_topic, 1, 1), (&sink_topic, 1, 1)]),
+    )
+    .await
+    .expect("create topics");
 
     // Assemble dfe-transform-vector config
     let work = TempDir::new().expect("work dir");
@@ -274,9 +283,11 @@ async fn e2e_kafka_pipeline_produces_consumes_with_transform() {
     let _ = tokio::time::timeout(Duration::from_secs(3), vector_child.wait()).await;
 
     // Explicit topic cleanup on the happy path.
-    let _ = admin
-        .delete_topics(&[source_topic.as_str(), sink_topic.as_str()])
-        .await;
+    let _ = within(
+        "deleting the topics",
+        admin.delete_topics(&[source_topic.as_str(), sink_topic.as_str()]),
+    )
+    .await;
 
     // Surface test failure AFTER cleanup.
     if let Err(msg) = test_outcome {
@@ -299,7 +310,13 @@ async fn e2e_a_scram_broker_passes_startup_validation_and_delivers() {
         eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
         return;
     };
-    let Some(fixture) = KafkaFixture::scram("kafka-scram-startup-validation").await else {
+    let Some(fixture) = within_limit(
+        "starting the SCRAM broker",
+        BROKER,
+        KafkaFixture::scram("kafka-scram-startup-validation"),
+    )
+    .await
+    else {
         crate::common::require_service_in_ci("Docker", "the SCRAM broker container did not start");
         eprintln!("Skipping: no SCRAM broker (Docker unavailable)");
         return;
@@ -315,10 +332,12 @@ async fn e2e_a_scram_broker_passes_startup_validation_and_delivers() {
     let mut admin_cfg = kf_base.clone();
     admin_cfg.group = group_id.clone();
     let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
-    admin
-        .create_topics(&[(&source_topic, 1, 1), (&sink_topic, 1, 1)])
-        .await
-        .expect("create topics over SCRAM");
+    within(
+        "creating the topics",
+        admin.create_topics(&[(&source_topic, 1, 1), (&sink_topic, 1, 1)]),
+    )
+    .await
+    .expect("create topics over SCRAM");
 
     let work = TempDir::new().expect("work dir");
     let data_dir = work.path().join("data");
@@ -342,9 +361,12 @@ async fn e2e_a_scram_broker_passes_startup_validation_and_delivers() {
     assembler::assemble(&dfe_config, &config_dir).expect("assemble config");
 
     // The gate the supervisor runs before it spawns Vector.
-    vector_validate(&dfe_config.vector, &config_dir)
-        .await
-        .expect("startup vector validate must pass against a SCRAM broker");
+    within(
+        "vector validate",
+        vector_validate(&dfe_config.vector, &config_dir),
+    )
+    .await
+    .expect("startup vector validate must pass against a SCRAM broker");
 
     let mut vector_child = Command::new(vector_bin)
         .arg("--config-dir")
@@ -393,13 +415,13 @@ async fn dead_letter_for(
     consumer_cfg.group = format!("{group_id}-dlq-consumer");
     consumer_cfg.topics = vec![dlq_topic.to_string()];
     consumer_cfg.auto_offset_reset = "earliest".into();
-    let consumer = KafkaTransport::new(&consumer_cfg)
+    let consumer = Reader::open(&consumer_cfg)
         .await
         .map_err(|e| format!("dlq consumer transport: {e}"))?;
     let deadline = Instant::now() + wait;
     let mut seen: Vec<String> = Vec::new();
     while Instant::now() < deadline {
-        match consumer.recv(10).await {
+        match within("receiving from a topic", consumer.recv(10)).await {
             Ok(batch) => {
                 for record in &batch.records {
                     let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&record.payload)
@@ -411,7 +433,7 @@ async fn dead_letter_for(
                     };
                     let found = entry["_org_id"].as_str().unwrap_or_default().to_string();
                     if found == org {
-                        let _ = consumer.close().await;
+                        consumer.close("closing the DLQ consumer").await;
                         return Ok(entry);
                     }
                     seen.push(found);
@@ -420,7 +442,7 @@ async fn dead_letter_for(
             Err(_) => sleep(Duration::from_millis(500)).await,
         }
     }
-    let _ = consumer.close().await;
+    consumer.close("closing the DLQ consumer").await;
     Err(format!(
         "no dead letter for {org} on {dlq_topic} within {wait:?}; saw {seen:?}"
     ))
@@ -530,7 +552,13 @@ async fn e2e_a_default_sink_carries_2_mib_and_counts_a_record_grown_past_the_cei
         eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
         return;
     };
-    let Some(fixture) = KafkaFixture::hermetic("kafka-record-ceiling").await else {
+    let Some(fixture) = within_limit(
+        "starting the broker",
+        BROKER,
+        KafkaFixture::hermetic("kafka-record-ceiling"),
+    )
+    .await
+    else {
         crate::common::require_service_in_ci("Docker", "the Kafka container did not start");
         eprintln!("Skipping: no Kafka container (Docker unavailable)");
         return;
@@ -548,14 +576,16 @@ async fn e2e_a_default_sink_carries_2_mib_and_counts_a_record_grown_past_the_cei
     let mut admin_cfg = kf_base.clone();
     admin_cfg.group = group_id.clone();
     let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
-    admin
-        .create_topics(&[
+    within(
+        "creating the topics",
+        admin.create_topics(&[
             (&source_topic, 1, 1),
             (&sink_topic, 1, 1),
             (&dlq_topic, 1, 1),
-        ])
-        .await
-        .expect("create topics");
+        ]),
+    )
+    .await
+    .expect("create topics");
 
     let work = TempDir::new().expect("work dir");
     let data_dir = work.path().join("data");
@@ -610,13 +640,15 @@ async fn e2e_a_default_sink_carries_2_mib_and_counts_a_record_grown_past_the_cei
 
     let _ = vector_child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(3), vector_child.wait()).await;
-    let _ = admin
-        .delete_topics(&[
+    let _ = within(
+        "deleting the topics",
+        admin.delete_topics(&[
             source_topic.as_str(),
             sink_topic.as_str(),
             dlq_topic.as_str(),
-        ])
-        .await;
+        ]),
+    )
+    .await;
 
     if let Err(msg) = outcome {
         panic!("record ceiling test failed: {msg}");
@@ -644,10 +676,7 @@ async fn run_ceiling_assertions(
     let (source_topic, sink_topic) = (topics.source, topics.sink);
     sleep(Duration::from_secs(3)).await;
 
-    let mut producer_cfg = kf_base.clone();
-    producer_cfg.group = format!("{group_id}-producer");
-    producer_cfg.topics = vec![source_topic.to_string()];
-    let producer = KafkaTransport::new(&producer_cfg)
+    let producer = within("building the producer", KafkaTransport::sender(kf_base))
         .await
         .map_err(|e| format!("producer transport: {e}"))?;
     let org = format!("{suffix}-grow");
@@ -663,9 +692,8 @@ async fn run_ceiling_assertions(
     let grown_after_transform =
         grown.len() + r#","enriched":true"#.len() + 2 * (SIX_MIB + r#","copy_a":"""#.len());
     for payload in [grown, two_mib] {
-        let sent = producer
-            .send(source_topic, bytes::Bytes::from(payload.into_bytes()))
-            .await;
+        let send = producer.send(source_topic, bytes::Bytes::from(payload.into_bytes()));
+        let sent = within("sending to the source topic", send).await;
         if !matches!(sent, scalo::transport::SendResult::Ok) {
             let _ = producer.close().await;
             return Err(format!("producer send failed: {sent:?}"));
@@ -677,13 +705,13 @@ async fn run_ceiling_assertions(
     consumer_cfg.group = format!("{group_id}-consumer");
     consumer_cfg.topics = vec![sink_topic.to_string()];
     consumer_cfg.auto_offset_reset = "earliest".into();
-    let consumer = KafkaTransport::new(&consumer_cfg)
+    let consumer = Reader::open(&consumer_cfg)
         .await
         .map_err(|e| format!("consumer transport: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let (mut delivered_len, mut grown_seen) = (None, false);
     while delivered_len.is_none() && Instant::now() < deadline {
-        match consumer.recv(10).await {
+        match within("receiving from a topic", consumer.recv(10)).await {
             Ok(batch) => {
                 for record in &batch.records {
                     let body = String::from_utf8_lossy(&record.payload);
@@ -696,7 +724,7 @@ async fn run_ceiling_assertions(
             Err(_) => sleep(Duration::from_millis(500)).await,
         }
     }
-    let _ = consumer.close().await;
+    consumer.close("closing the sink consumer").await;
     let Some(delivered_len) = delivered_len else {
         let totals =
             match dfe_transform_vector::metrics::scrape::fetch_exposition(exporter_addr).await {
@@ -774,7 +802,13 @@ const SMALL_MESSAGE_MAX_BYTES: &str = "200000";
 async fn e2e_an_oversize_record_on_the_bus_is_dead_lettered_once() {
     crate::common::skip_if_no_vector!();
 
-    let Some(fixture) = KafkaFixture::acquire("kafka-oversize-dead-letters").await else {
+    let Some(fixture) = within_limit(
+        "starting the broker",
+        BROKER,
+        KafkaFixture::acquire("kafka-oversize-dead-letters"),
+    )
+    .await
+    else {
         crate::common::require_service_in_ci("Kafka", "live unreachable and no Docker");
         eprintln!("Skipping: no Kafka backend available (live unreachable AND no Docker)");
         return;
@@ -792,14 +826,16 @@ async fn e2e_an_oversize_record_on_the_bus_is_dead_lettered_once() {
     admin_cfg.group = group_id.clone();
     admin_cfg.topics = vec![source_topic.clone()];
     let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
-    admin
-        .create_topics(&[
+    within(
+        "creating the topics",
+        admin.create_topics(&[
             (&source_topic, 1, 1),
             (&sink_topic, 1, 1),
             (&dlq_topic, 1, 1),
-        ])
-        .await
-        .expect("create topics");
+        ]),
+    )
+    .await
+    .expect("create topics");
 
     let work = TempDir::new().expect("work dir");
     let data_dir = work.path().join("data");
@@ -853,13 +889,15 @@ async fn e2e_an_oversize_record_on_the_bus_is_dead_lettered_once() {
 
     let _ = vector_child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(3), vector_child.wait()).await;
-    let _ = admin
-        .delete_topics(&[
+    let _ = within(
+        "deleting the topics",
+        admin.delete_topics(&[
             source_topic.as_str(),
             sink_topic.as_str(),
             dlq_topic.as_str(),
-        ])
-        .await;
+        ]),
+    )
+    .await;
 
     if let Err(msg) = outcome {
         panic!("oversize test failed: {msg}");
@@ -911,10 +949,7 @@ async fn run_oversize_assertions(
     let (source_topic, sink_topic) = (topics.source, topics.sink);
     sleep(Duration::from_secs(3)).await;
 
-    let mut producer_cfg = kf_base.clone();
-    producer_cfg.group = format!("{group_id}-producer");
-    producer_cfg.topics = vec![source_topic.to_string()];
-    let producer = KafkaTransport::new(&producer_cfg)
+    let producer = within("building the producer", KafkaTransport::sender(kf_base))
         .await
         .map_err(|e| format!("producer transport: {e}"))?;
     // One partition, so the marker reaches the size cap after the oversize one.
@@ -926,9 +961,8 @@ async fn run_oversize_assertions(
     let sent_bytes = oversize.len();
     let marker = format!(r#"{{"id":"{suffix}-marker"}}"#);
     for payload in [oversize, marker] {
-        let sent = producer
-            .send(source_topic, bytes::Bytes::from(payload.into_bytes()))
-            .await;
+        let send = producer.send(source_topic, bytes::Bytes::from(payload.into_bytes()));
+        let sent = within("sending to the source topic", send).await;
         if !matches!(
             sent,
             scalo::transport::SendResult::Ok | scalo::transport::SendResult::Backpressured
@@ -943,13 +977,13 @@ async fn run_oversize_assertions(
     consumer_cfg.group = format!("{group_id}-consumer");
     consumer_cfg.topics = vec![sink_topic.to_string()];
     consumer_cfg.auto_offset_reset = "earliest".into();
-    let consumer = KafkaTransport::new(&consumer_cfg)
+    let consumer = Reader::open(&consumer_cfg)
         .await
         .map_err(|e| format!("consumer transport: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let (mut marker_seen, mut oversize_seen) = (false, false);
     while !marker_seen && Instant::now() < deadline {
-        match consumer.recv(10).await {
+        match within("receiving from a topic", consumer.recv(10)).await {
             Ok(batch) => {
                 for record in &batch.records {
                     let body = String::from_utf8_lossy(&record.payload);
@@ -960,7 +994,7 @@ async fn run_oversize_assertions(
             Err(_) => sleep(Duration::from_millis(500)).await,
         }
     }
-    let _ = consumer.close().await;
+    consumer.close("closing the sink consumer").await;
     if !marker_seen {
         return Err("the marker did not reach the sink topic within 30s".into());
     }
@@ -1037,18 +1071,14 @@ async fn run_pipeline_assertions(
     sleep(Duration::from_secs(3)).await;
 
     // Producer: send a test message to the source topic.
-    let mut producer_cfg = kf_base.clone();
-    producer_cfg.group = format!("{group_id}-producer");
-    producer_cfg.topics = vec![source_topic.to_string()];
-    let producer = KafkaTransport::new(&producer_cfg)
+    let producer = within("building the producer", KafkaTransport::sender(kf_base))
         .await
         .map_err(|e| format!("producer transport: {e}"))?;
 
     // The first argument is the destination topic, not a record key.
     let test_payload = format!(r#"{{"id":"{suffix}","value":"hello"}}"#);
-    let send_result = producer
-        .send(source_topic, bytes::Bytes::from(test_payload.into_bytes()))
-        .await;
+    let send = producer.send(source_topic, bytes::Bytes::from(test_payload.into_bytes()));
+    let send_result = within("sending to the source topic", send).await;
     let send_ok = matches!(
         send_result,
         scalo::transport::SendResult::Ok | scalo::transport::SendResult::Backpressured
@@ -1063,14 +1093,14 @@ async fn run_pipeline_assertions(
     consumer_cfg.group = format!("{group_id}-consumer");
     consumer_cfg.topics = vec![sink_topic.to_string()];
     consumer_cfg.auto_offset_reset = "earliest".into();
-    let consumer = KafkaTransport::new(&consumer_cfg)
+    let consumer = Reader::open(&consumer_cfg)
         .await
         .map_err(|e| format!("consumer transport: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen_payload: Option<String> = None;
     while Instant::now() < deadline {
-        let batch = match consumer.recv(10).await {
+        let batch = match within("receiving from a topic", consumer.recv(10)).await {
             Ok(b) => b,
             Err(_) => {
                 sleep(Duration::from_millis(500)).await;
@@ -1086,12 +1116,13 @@ async fn run_pipeline_assertions(
         }
         if seen_payload.is_some() {
             // Commit tokens live on the batch, not per-record (WorkBatch spine).
-            let _ = consumer.commit(&batch.commit_tokens).await;
+            let commit = consumer.commit(&batch.commit_tokens);
+            let _ = within("committing on the sink topic", commit).await;
             break;
         }
         sleep(Duration::from_millis(500)).await;
     }
-    let _ = consumer.close().await;
+    consumer.close("closing the sink consumer").await;
 
     let payload = seen_payload.ok_or_else(|| {
         "did not receive enriched message on sink topic within 30s \
@@ -1213,7 +1244,9 @@ impl FailingRun {
             eprintln!("Skipping: Vector binary not available (run scripts/fetch-vector.sh)");
             return None;
         };
-        let Some(fixture) = KafkaFixture::hermetic(name).await else {
+        let Some(fixture) =
+            within_limit("starting the broker", BROKER, KafkaFixture::hermetic(name)).await
+        else {
             crate::common::require_service_in_ci("Docker", "the Kafka container did not start");
             eprintln!("Skipping: no Kafka container (Docker unavailable)");
             return None;
@@ -1228,10 +1261,12 @@ impl FailingRun {
         let mut admin_cfg = fixture.config.clone();
         admin_cfg.group = group.clone();
         let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
-        admin
-            .create_topics(&[(&source, 1, 1), (&sink, 1, 1), (&dlq, 1, 1)])
-            .await
-            .expect("create topics");
+        within(
+            "creating the topics",
+            admin.create_topics(&[(&source, 1, 1), (&sink, 1, 1), (&dlq, 1, 1)]),
+        )
+        .await
+        .expect("create topics");
 
         let work = TempDir::new().expect("work dir");
         let data_dir = work.path().join("data");
@@ -1255,9 +1290,12 @@ impl FailingRun {
         config.sink.dlq_topic = dlq.clone();
         config.validate().expect("config validates");
         assembler::assemble(&config, &config_dir).expect("assemble config");
-        vector_validate(&config.vector, &config_dir)
-            .await
-            .expect("vector validate");
+        within(
+            "vector validate",
+            vector_validate(&config.vector, &config_dir),
+        )
+        .await
+        .expect("vector validate");
 
         let vector = spawn_assembled(vector_bin, work.path());
 
@@ -1279,7 +1317,7 @@ impl FailingRun {
     /// Restart Vector with the dead letter sink on `brokers`, and return the
     /// ones it had.
     async fn restart_with_dlq_brokers(&mut self, brokers: &str) -> String {
-        let _ = self.vector.kill().await;
+        let _ = within("killing Vector", self.vector.kill()).await;
         let path = self.work.path().join("cfg").join("90_sink.yaml");
         let text = fs::read_to_string(&path).expect("sink config");
         let mut yaml: serde_json::Value =
@@ -1294,14 +1332,13 @@ impl FailingRun {
     }
 
     async fn send(&mut self, payloads: &[String]) {
-        let mut config = self.fixture.config.clone();
-        config.group = format!("{}-producer", self.group);
-        config.topics = vec![self.source.clone()];
-        let producer = KafkaTransport::new(&config).await.expect("producer");
+        let producer = KafkaTransport::sender(&self.fixture.config);
+        let producer = within("building the producer", producer)
+            .await
+            .expect("producer");
         for payload in payloads {
-            let sent = producer
-                .send(&self.source, bytes::Bytes::from(payload.clone()))
-                .await;
+            let send = producer.send(&self.source, bytes::Bytes::from(payload.clone()));
+            let sent = within("sending to the source topic", send).await;
             assert!(sent.is_ok(), "seeding {payload} failed: {sent:?}");
             self.produced += 1;
         }
@@ -1311,15 +1348,17 @@ impl FailingRun {
     /// Wait until `topic` refuses a record with no key. A busy broker takes the
     /// change some time after `kafka-configs.sh` returns.
     async fn until_refused(&self, topic: &str) {
-        let mut config = self.fixture.config.clone();
-        config.group = format!("{}-probe", self.group);
-        config.topics = vec![topic.to_string()];
-        let producer = KafkaTransport::new(&config).await.expect("producer");
-        let deadline = Instant::now() + SETTLE;
-        while producer
-            .send(topic, bytes::Bytes::from_static(b"probe"))
+        let producer = KafkaTransport::sender(&self.fixture.config);
+        let producer = within("building the probe producer", producer)
             .await
-            .is_ok()
+            .expect("producer");
+        let deadline = Instant::now() + SETTLE;
+        while within(
+            "sending the probe",
+            producer.send(topic, bytes::Bytes::from_static(b"probe")),
+        )
+        .await
+        .is_ok()
         {
             assert!(Instant::now() < deadline, "{topic} still takes the record");
             sleep(Duration::from_millis(10)).await;
@@ -1332,7 +1371,8 @@ impl FailingRun {
         let deadline = Instant::now() + SETTLE;
         loop {
             // The broker has no lag to give for a group it hasn't heard from.
-            match self.admin.get_consumer_lag(&self.group, &self.source).await {
+            let lag = self.admin.get_consumer_lag(&self.group, &self.source);
+            match within("reading the consumer lag", lag).await {
                 Ok(lag) => return self.produced - lag[&0],
                 Err(e) => assert!(Instant::now() < deadline, "consumer lag: {e}"),
             }
@@ -1358,7 +1398,7 @@ impl FailingRun {
         config.group = format!("{}-{topic}-{}", self.group, unique_suffix());
         config.topics = vec![topic.to_string()];
         config.auto_offset_reset = "earliest".into();
-        let consumer = KafkaTransport::new(&config).await.expect("consumer");
+        let consumer = Reader::open(&config).await.expect("consumer");
         let started = Instant::now();
         let mut last = Instant::now();
         let mut records = Vec::new();
@@ -1369,7 +1409,7 @@ impl FailingRun {
             if records.is_empty() && want > 0 && started.elapsed() > Duration::from_secs(15) {
                 break;
             }
-            if let Ok(batch) = consumer.recv(10).await
+            if let Ok(batch) = within("receiving from a topic", consumer.recv(10)).await
                 && !batch.records.is_empty()
             {
                 records.extend(batch.records.iter().map(|r| r.payload.to_vec()));
@@ -1378,7 +1418,7 @@ impl FailingRun {
                 sleep(Duration::from_millis(100)).await;
             }
         }
-        let _ = consumer.close().await;
+        consumer.close("closing the consumer").await;
         records
     }
 
@@ -1406,9 +1446,9 @@ impl FailingRun {
         }
     }
 
-    fn set_topic_config(&self, topic: &str, change: &[&str]) {
-        let broker = self.fixture.broker().expect("a broker container");
-        let mut argv = vec![
+    async fn set_topic_config(&self, topic: &str, change: &[&str]) {
+        let broker = self.fixture.broker().expect("a broker container").clone();
+        let argv: Vec<String> = [
             "/opt/kafka/bin/kafka-configs.sh",
             "--bootstrap-server",
             "localhost:9093",
@@ -1417,18 +1457,23 @@ impl FailingRun {
             "topics",
             "--entity-name",
             topic,
-        ];
-        argv.extend_from_slice(change);
-        let _ = broker.exec(&argv);
+        ]
+        .iter()
+        .chain(change)
+        .map(|arg| (*arg).to_string())
+        .collect();
+        off_thread("changing the topic config", BROKER, move || {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let _ = broker.exec(&argv);
+        })
+        .await;
     }
 
     async fn stop(mut self) {
         let _ = self.vector.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.vector.wait()).await;
-        let _ = self
-            .admin
-            .delete_topics(&[&self.source, &self.sink, &self.dlq])
-            .await;
+        let topics = [&*self.source, &*self.sink, &*self.dlq];
+        let _ = within("deleting the topics", self.admin.delete_topics(&topics)).await;
     }
 }
 
@@ -1590,7 +1635,8 @@ async fn e2e_a_record_a_broker_refuses_for_good_is_counted_as_rejected() {
             return;
         };
         let topic = if on_dlq { &run.dlq } else { &run.sink };
-        run.set_topic_config(topic, &["--add-config", "cleanup.policy=compact"]);
+        run.set_topic_config(topic, &["--add-config", "cleanup.policy=compact"])
+            .await;
         run.until_refused(topic).await;
         run.send(&[refused.to_string()]).await;
         // Filtered by the transform, so nothing but its offset moves.
@@ -1649,32 +1695,38 @@ impl Supervised {
         let mut admin_cfg = fixture.config.clone();
         admin_cfg.group = group.clone();
         let admin = KafkaAdmin::new(&admin_cfg).expect("admin");
-        admin
-            .create_topics(&[(&source, 1, 1), (&sink, 1, 1)])
-            .await
-            .expect("create topics");
+        within(
+            "creating the topics",
+            admin.create_topics(&[(&source, 1, 1), (&sink, 1, 1)]),
+        )
+        .await
+        .expect("create topics");
 
         if backlog > 0 {
-            let broker = fixture.broker().expect("a broker container");
+            let broker = fixture.broker().expect("a broker container").clone();
             let produce = format!(
                 "seq 1 {backlog} | sed 's/.*/{{\"id\":\"&\"}}/' | \
                  /opt/kafka/bin/kafka-console-producer.sh \
                  --bootstrap-server localhost:9093 --topic {source}"
             );
-            let _ = broker.exec(&["sh", "-c", &produce]);
-            // A group with no committed offset has no lag to report.
-            let _ = broker.exec(&[
-                "/opt/kafka/bin/kafka-consumer-groups.sh",
-                "--bootstrap-server",
-                "localhost:9093",
-                "--group",
-                &group,
-                "--topic",
-                &source,
-                "--reset-offsets",
-                "--to-earliest",
-                "--execute",
-            ]);
+            let (group, source) = (group.clone(), source.clone());
+            off_thread("seeding the backlog", BROKER, move || {
+                let _ = broker.exec(&["sh", "-c", &produce]);
+                // A group with no committed offset has no lag to report.
+                let _ = broker.exec(&[
+                    "/opt/kafka/bin/kafka-consumer-groups.sh",
+                    "--bootstrap-server",
+                    "localhost:9093",
+                    "--group",
+                    &group,
+                    "--topic",
+                    &source,
+                    "--reset-offsets",
+                    "--to-earliest",
+                    "--execute",
+                ]);
+            })
+            .await;
         }
 
         let work = TempDir::new().expect("work dir");
@@ -1758,21 +1810,22 @@ reload:
 
     /// What `/scaling/pressure` serves, `None` until the ops port answers.
     async fn pressure(&self) -> Option<f64> {
-        if tokio::net::TcpStream::connect(&self.ops_addr)
-            .await
-            .is_err()
-        {
+        let connect = tokio::net::TcpStream::connect(&self.ops_addr);
+        if within("connecting to the ops port", connect).await.is_err() {
             return None;
         }
         let url = format!("http://{}/scaling/pressure", self.ops_addr);
-        let (status, body) = crate::common::reqwest_lite(&url).await;
+        let get = crate::common::reqwest_lite(&url);
+        let (status, body) = within("reading the pressure", get).await;
         (status == 200).then(|| body.trim().parse().expect("a number"))
     }
 
     /// The group's committed lag on the source.
     async fn lag(&self) -> i64 {
-        let lag = self.admin.get_consumer_lag(&self.group, &self.source).await;
-        lag.expect("consumer lag")[&0]
+        let lag = self.admin.get_consumer_lag(&self.group, &self.source);
+        within("reading the consumer lag", lag)
+            .await
+            .expect("consumer lag")[&0]
     }
 
     /// SIGTERM, so the supervisor stops Vector before it exits.
@@ -1786,7 +1839,7 @@ reload:
         }
         let exited = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
         if exited.is_err() {
-            let _ = self.child.kill().await;
+            let _ = within("killing the app", self.child.kill()).await;
         }
     }
 }
@@ -1802,7 +1855,13 @@ async fn e2e_scaling_pressure_rises_on_a_backlog_and_not_on_a_load_it_keeps_up_w
         );
         return;
     };
-    let Some(fixture) = KafkaFixture::hermetic("scaling-pressure").await else {
+    let Some(fixture) = within_limit(
+        "starting the broker",
+        BROKER,
+        KafkaFixture::hermetic("scaling-pressure"),
+    )
+    .await
+    else {
         crate::common::require_service_in_ci("Docker", "the Kafka container did not start");
         return;
     };
@@ -1812,11 +1871,9 @@ async fn e2e_scaling_pressure_rises_on_a_backlog_and_not_on_a_load_it_keeps_up_w
     let busy = Supervised::start(&fixture, vector_bin, "busy", None, 0).await;
     let idle = Supervised::start(&fixture, vector_bin, "idle", None, 0).await;
 
-    let mut producer_config = fixture.config.clone();
-    producer_config.group = format!("{}-producer", busy.group);
-    producer_config.topics = vec![busy.source.clone()];
+    let producer = KafkaTransport::sender(&fixture.config);
     let producer = Arc::new(
-        KafkaTransport::new(&producer_config)
+        within("building the producer", producer)
             .await
             .expect("producer"),
     );
@@ -1862,7 +1919,9 @@ async fn e2e_scaling_pressure_rises_on_a_backlog_and_not_on_a_load_it_keeps_up_w
     }
 
     producing.cancel();
-    let sent = load.await.expect("producer task");
+    let sent = within("stopping the load", load)
+        .await
+        .expect("producer task");
     let busy_delivered = sent - busy.lag().await;
     let stuck_lag = stuck.lag().await;
     let landed = format!(
