@@ -337,8 +337,8 @@ impl Bridge {
                 "bridge.from_vector listener",
             )
             .await?;
-            let downstream = GrpcTransport::new(&downstream_config(&config.sink))
-                .await
+            let downstream = GrpcTransport::builder(&downstream_config(&config.sink))
+                .start_sender()
                 .map_err(|e| {
                     Error::Transport(format!(
                         "sink.endpoint '{}' is not a usable endpoint: {e}",
