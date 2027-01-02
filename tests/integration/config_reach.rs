@@ -199,11 +199,12 @@ fn a_misspelt_logging_value_is_named_as_a_config_error() {
 /// there would be written into the Vector config as plain text.
 #[test]
 fn a_librdkafka_option_the_generator_overwrites_or_a_credential_is_refused() {
-    let cases: [(&str, &str, &str); 10] = [
+    let cases: [(&str, &str, &str); 11] = [
         ("sink", "compression.type", "sink.compression"),
         ("sink", "compression.codec", "sink.compression"),
         ("sink", "security.protocol", "sink.sasl.enabled"),
         ("source", "sasl.mechanism", "source.sasl.mechanism"),
+        ("source", "message.max.bytes", "fetch.max.bytes"),
         ("sink", "sasl.mechanisms", "sink.sasl.mechanism"),
         ("sink", "sasl.password", "sink.sasl"),
         ("source", "ssl.key.password", "source.sasl"),

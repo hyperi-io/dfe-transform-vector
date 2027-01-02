@@ -25,7 +25,7 @@ use bytes::Bytes;
 use dfe_transform_vector::bridge::{VECTOR_EVENT_LEVELS, as_event, decodes_within, parsed_size};
 use scalo::transport::vector_compat::{event_wrapper_to_json, json_to_event_wrapper};
 
-/// What a run may take once parsed in a pod with the contract's 512 MiB limit.
+/// What a run may take once parsed in a 512 MiB pod.
 const RUN_BUDGET: usize = 62 * 1024 * 1024;
 
 /// One step through an arm's work, returning the bytes and the records it made.
