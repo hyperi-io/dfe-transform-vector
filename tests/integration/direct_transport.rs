@@ -1791,6 +1791,19 @@ fn the_templates_name_the_components_the_generator_emits() {
         )),
         "bus template's record ceiling differs from scalo's"
     );
+    let source =
+        dfe_transform_vector::config::generate::source_librdkafka_layers(&SourceConfig::default());
+    for key in [
+        "fetch.max.bytes",
+        "message.max.bytes",
+        "queued.max.messages.kbytes",
+        "fetch.queue.backoff.ms",
+    ] {
+        assert!(
+            bus.contains(&format!("{key}: \"{}\"", source[key])),
+            "bus template's {key} differs from the one a default source is generated with"
+        );
+    }
     assert!(
         direct.contains(&BridgeConfig::default().to_vector),
         "direct template must use the default bridge.to_vector address"

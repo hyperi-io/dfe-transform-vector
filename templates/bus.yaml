@@ -64,6 +64,14 @@ sources:
     metrics:
       # Publishes consumer lag per topic, which is what KEDA scales on.
       topic_lag_metric: true
+    librdkafka_options:
+      # Fetch from Kafka in small blocks. A larger record still arrives.
+      fetch.max.bytes: "1048576"
+      # Keep this equal to the fetch: librdkafka refuses a client where it is higher.
+      message.max.bytes: "1048576"
+      # For each partition this pod reads.
+      queued.max.messages.kbytes: "4096"
+      fetch.queue.backoff.ms: "50"
 
 transforms:
   # THE STEP YOU REPLACE. A no-op: it takes the record and passes it on

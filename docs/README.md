@@ -9,6 +9,7 @@ How dfe-transform-vector is built and configured, and how to move a pipeline ont
 - [Direct transport](direct-transport.md)
 - [Configuration](reference/configuration.md)
 - [librdkafka settings](librdkafka.md)
+- [Resources](resources.md) -- the pod's requests and limits, and the measured memory
 - [Moving off the Vector chart](migration.md)
 - [config-schema.yaml](config-schema.yaml) -- the configuration as a JSON Schema (YAML)
 - [config-schema.json](config-schema.json) -- the configuration as a JSON Schema (JSON)

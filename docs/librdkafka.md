@@ -36,11 +36,12 @@ A layer therefore outranks `sink.batch.timeout_secs`. The production profile nam
 
 ## Derived keys
 
-A few keys are derived from the big dials and written after the merge, so `librdkafka_options` can't reach them:
+A few keys are derived from another setting and written after the merge, so `librdkafka_options` can't reach them:
 
 | Key | Owned by | Written when |
 |---|---|---|
 | `compression.type`, `compression.codec` | `sink.compression` | always, on the sink, as Vector's `compression` field |
+| `message.max.bytes` | `fetch.max.bytes` in `source.librdkafka_options` | always, on the source |
 | `security.protocol` | `{source,sink}.sasl.enabled` + `.tls.enabled` | either is on |
 | `sasl.mechanism`, `sasl.mechanisms` | `{source,sink}.sasl.mechanism` | SASL is on |
 | `enable.ssl.certificate.verification` | `{source,sink}.tls.skip_verify` | TLS is on and verification is skipped |
@@ -49,7 +50,7 @@ A few keys are derived from the big dials and written after the merge, so `librd
 
 librdkafka has no key for the TLS version floor, so the supervisor writes the profile's floor to `<config_dir>.openssl.cnf` and starts Vector with `OPENSSL_CONF` naming it. One file covers the whole Vector process, so `config-check` rejects a source and sink with TLS on whose profiles need different floors. One side on TLS, or both on the same profile, is fine.
 
-`config-check` rejects one of these in `librdkafka_options` while its big dial writes it (see "Written when"), and names the dial. The central profile can set one, and the big dial overwrites it. Any other key can be set in either, bar three checks on the merged layers:
+`config-check` rejects one of these in `librdkafka_options` while its owner writes it (see "Written when"), and names the owner. The central profile can set one, and the owner overwrites it. Any other key can be set in either, bar three checks on the merged layers:
 
 - A key that carries a credential, such as `sasl.password`, is rejected, because these options reach Vector's config as text.
 - `enable.auto.offset.store: true` is rejected on the source, because librdkafka would then store offsets at fetch, before the sink acknowledges.
@@ -109,11 +110,9 @@ Left at librdkafka's default, unless a layer or a Vector field above writes them
 
 | Setting | Default |
 |---|---|
-| `queued.max.messages.kbytes` | `65536` (64 MiB) |
 | `socket.receive.buffer.bytes` | `0` (OS default) |
 | `heartbeat.interval.ms` | `3000` |
 | `max.poll.interval.ms` | `300000` |
-| `fetch.max.bytes` | `52428800` (50 MiB) |
 | `acks` | `all` (-1), which idempotence needs anyway |
 | `retries` | `2147483647` |
 
@@ -126,12 +125,18 @@ Layer 2, and the record ceiling written when no layer sets it:
 | `queue.buffering.max.kbytes` | producer | `262144` (256 MiB) |
 | `enable.idempotence` | producer | `true` |
 | `enable.auto.commit` | consumer | `true` |
+| `fetch.max.bytes` | consumer | `1048576` (1 MiB) |
+| `message.max.bytes` | consumer | `1048576` (1 MiB) |
+| `queued.max.messages.kbytes` | consumer | `4096` (4 MiB) for each partition |
+| `fetch.queue.backoff.ms` | consumer | `50` |
 | `message.max.bytes` | producer | `16777216` (16 MiB), scalo's `MESSAGE_MAX_BYTES` |
 
 - `queue.buffering.max.kbytes`: librdkafka's default 1 GiB producer queue is too large for a transform-vector pod.
 - `enable.idempotence`: the sink retries without limit, and a retry on a non-idempotent producer can reorder and duplicate records within a partition.
 - `enable.auto.commit`: Vector's kafka source stores offsets on delivery and leaves the periodic flush to librdkafka's commit timer, which the baseline's `false` never arms. Vector still commits on rebalance and clean shutdown, so the baseline left reported lag stuck between those points rather than losing offsets.
-- `message.max.bytes`: the record ceiling every other stage's producer and every topic scalo creates accept, where librdkafka's default of `1000000` rejects a larger record. Written only where neither layer 1 nor `sink.librdkafka_options` sets the key. The size cap in front of the sink reads the same value.
+- `fetch.max.bytes` and the three under it: fetch from Kafka in small blocks. A larger record still arrives. librdkafka needs `message.max.bytes` at or under the fetch, so the source's is always a copy of its `fetch.max.bytes`.
+- `queued.max.messages.kbytes`: Vector gives each partition its own queue, and librdkafka then applies the limit to each. A pod reading 32 partitions can hold 128 MiB of fetched records.
+- `message.max.bytes` on the producer: the record ceiling every other stage's producer and every topic scalo creates accept, where librdkafka's default of `1000000` rejects a larger record. Written only where neither layer 1 nor `sink.librdkafka_options` sets the key. The size cap in front of the sink reads the same value.
 
 ## Central config file
 

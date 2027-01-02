@@ -238,6 +238,7 @@ In a chart deployment a config or file set change rolls the pods anyway, because
 - [docs/reference/configuration.md](docs/reference/configuration.md): the config layers and the chart.
 - [docs/migration.md](docs/migration.md): moving a pipeline off the official Vector chart.
 - [docs/librdkafka.md](docs/librdkafka.md): the librdkafka settings Vector's Kafka source and sink are given.
+- [docs/resources.md](docs/resources.md): the pod's requests and limits, and the measured memory.
 - [tests/TESTING.md](tests/TESTING.md): the test tiers, and the e2e cases that need Docker and a Vector binary.
 
 The suite's published docs are at <https://dfe.docs.hyperi.io>, and this repository's pages at <https://dfe.docs.hyperi.io/dfe-transform-vector/>.

@@ -89,6 +89,7 @@ const CERTIFICATE_VERIFICATION_KEY: &str = "enable.ssl.certificate.verification"
 
 /// librdkafka's producer key for the largest record it puts on the wire.
 const MESSAGE_MAX_BYTES_KEY: &str = "message.max.bytes";
+const FETCH_MAX_BYTES_KEY: &str = "fetch.max.bytes";
 
 /// Room left under `message.max.bytes` for the key, headers and record framing.
 const RECORD_FRAMING_BYTES: u64 = 128;
@@ -684,7 +685,10 @@ pub fn generate_observability_yaml(address: &str) -> Value {
 /// `enable.ssl.certificate.verification`, so setting it by hand stays allowed.
 #[must_use]
 pub fn derived_source_options(source: &SourceConfig) -> Vec<(&'static str, &'static str)> {
-    let mut derived = Vec::new();
+    let mut derived = vec![(
+        MESSAGE_MAX_BYTES_KEY,
+        "fetch.max.bytes in source.librdkafka_options",
+    )];
     if security_protocol(&source.sasl, &source.tls).is_some() {
         derived.push((
             "security.protocol",
@@ -745,7 +749,14 @@ pub fn derived_sink_options(sink: &SinkConfig) -> Vec<(&'static str, &'static st
 /// Vector arms its offset-commit timer only with auto-commit on, and the shared
 /// DFE baseline turns it off -- see docs/librdkafka.md, Service-Specific
 /// Overrides.
-const SERVICE_CONSUMER_OVERRIDES: &[(&str, &str)] = &[("enable.auto.commit", "true")];
+///
+/// The other keys fetch from Kafka in small blocks. A larger record still arrives.
+const SERVICE_CONSUMER_OVERRIDES: &[(&str, &str)] = &[
+    ("enable.auto.commit", "true"),
+    (FETCH_MAX_BYTES_KEY, "1048576"),
+    ("queued.max.messages.kbytes", "4096"),
+    ("fetch.queue.backoff.ms", "50"),
+];
 
 /// Service-specific producer librdkafka overrides for transform-vector.
 ///
@@ -769,11 +780,16 @@ const SERVICE_PRODUCER_OVERRIDES: &[(&str, &str)] = &[
 /// `librdkafka_options`.
 #[must_use]
 pub fn source_librdkafka_layers(source: &SourceConfig) -> BTreeMap<String, String> {
-    merge_librdkafka_layers(&[
+    let mut layers = merge_librdkafka_layers(&[
         kafka_defaults::consumer_profile("production"),
         kafka_defaults::profile_to_map(SERVICE_CONSUMER_OVERRIDES),
         source.librdkafka_options.clone(),
-    ])
+    ]);
+    // librdkafka refuses a client whose `message.max.bytes` is over its `fetch.max.bytes`.
+    if let Some(fetch) = layers.get(FETCH_MAX_BYTES_KEY).cloned() {
+        layers.insert(MESSAGE_MAX_BYTES_KEY.to_string(), fetch);
+    }
+    layers
 }
 
 fn build_source_librdkafka(source: &SourceConfig) -> Mapping {
@@ -1166,9 +1182,7 @@ mod tests {
         assert!(text.contains("enable.auto.commit: \"true\""));
         assert!(text.contains("statistics.interval.ms: \"1000\""));
         // Left to librdkafka's defaults
-        assert!(!text.contains("queued.max.messages.kbytes"));
         assert!(!text.contains("socket.receive.buffer.bytes"));
-        assert!(!text.contains("fetch.max.bytes"));
         // Session/commit timing
         assert!(text.contains("session_timeout_ms: 30000"));
         assert!(text.contains("commit_interval_ms: 5000"));
@@ -1678,22 +1692,56 @@ mod tests {
     }
 
     #[test]
-    fn source_yaml_user_librdkafka_overrides() {
-        let mut source = SourceConfig::default();
-        source
-            .librdkafka_options
-            .insert("fetch.max.bytes".into(), "52428800".into());
-        source
-            .librdkafka_options
-            .insert("custom.option".into(), "value".into());
-
-        let yaml = generate_source_yaml(&source, &BridgeConfig::default());
-        let text = scalo::yaml::to_string(&yaml).unwrap();
-
-        // User override replaces default
-        assert!(text.contains("fetch.max.bytes: \"52428800\""));
-        // Custom option included
-        assert!(text.contains("custom.option: value"));
+    fn the_source_fetches_in_small_blocks_unless_an_option_says_otherwise() {
+        const KEYS: [&str; 5] = [
+            "fetch.max.bytes",
+            MESSAGE_MAX_BYTES_KEY,
+            "queued.max.messages.kbytes",
+            "fetch.queue.backoff.ms",
+            "custom.option",
+        ];
+        // The operator's options, and the value of each key.
+        type Case = (&'static [(&'static str, &'static str)], [&'static str; 5]);
+        let cases: [Case; 6] = [
+            (&[], ["1048576", "1048576", "4096", "50", ""]),
+            (
+                &[("fetch.max.bytes", "52428800"), ("custom.option", "value")],
+                ["52428800", "52428800", "4096", "50", "value"],
+            ),
+            (
+                &[("fetch.max.bytes", "262144")],
+                ["262144", "262144", "4096", "50", ""],
+            ),
+            (
+                &[("fetch.max.bytes", "0x40000")],
+                ["0x40000", "0x40000", "4096", "50", ""],
+            ),
+            (
+                &[("queued.max.messages.kbytes", "2048")],
+                ["1048576", "1048576", "2048", "50", ""],
+            ),
+            (
+                &[("fetch.queue.backoff.ms", "1000")],
+                ["1048576", "1048576", "4096", "1000", ""],
+            ),
+        ];
+        for (options, want) in cases {
+            let source = SourceConfig {
+                librdkafka_options: options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            let written = build_source_librdkafka(&source);
+            let runs = KEYS.map(|name| {
+                written
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            });
+            assert_eq!(runs, want, "{options:?}");
+        }
     }
 
     #[test]

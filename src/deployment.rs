@@ -192,11 +192,11 @@ pub fn contract() -> DeploymentContract {
         resources: ResourcesContract {
             requests: ResourceList {
                 cpu: "100m".into(),
-                memory: "128Mi".into(),
+                memory: "384Mi".into(),
             },
             limits: ResourceList {
                 cpu: "500m".into(),
-                memory: "512Mi".into(),
+                memory: "1Gi".into(),
             },
         },
         ..DeploymentContract::default()
